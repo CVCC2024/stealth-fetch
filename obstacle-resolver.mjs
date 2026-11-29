@@ -9,6 +9,41 @@
  * All resolvers run in sequence; each logs what it found and did.
  */
 
+
+// ─── Safe click rules ────────────────────────────────────────────────
+// Every click below must pass these. A click is allowed only
+//  - inside a real blocker (a vendor banner, a dialog/modal, or a fixed/sticky layer), never anywhere on the page;
+//  - on a whole-text match ("Accept all"), never a fragment ("ok" is inside "Book");
+//  - on a control that cannot send a form with fields to fill in, and cannot leave the page
+//    (age gates may follow a same-site link that is not a booking/order/cart page).
+const SAFE = String.raw`
+  const vis = (e) => { const r = e.getBoundingClientRect(), c = getComputedStyle(e); return r.width > 0 && r.height > 0 && c.visibility !== 'hidden' && c.display !== 'none' && Number(c.opacity) !== 0; };
+  const layered = (e) => { for (let n = e; n && n !== document.body; n = n.parentElement) { const p = getComputedStyle(n).position; if (p === 'fixed' || p === 'sticky') return true; } return false; };
+  const siteChrome = (e) => !!e.closest('nav, header, footer, main') || e.matches('body, html') || /(^|[\s_-])(nav|navbar|header|menu)([\s_-]|$)/i.test((e.className && e.className.baseVal === undefined ? e.className : '') + ' ' + e.id);
+  const DIALOG = '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog[open]';
+  const blocker = (e) => vis(e) && !e.matches('body, html') && (e.matches(DIALOG) || (layered(e) && !siteChrome(e)));
+  const label = (e) => (e.innerText || e.value || '').replace(/\s+/g, ' ').trim();
+  const fillable = (f) => !!f && [...f.querySelectorAll('input, textarea, select')].some((i) => i.tagName === 'TEXTAREA' || /^(text|email|tel|password|number|search|url)$/.test(i.type));
+  const DANGER = /book|reserv|order|cart|checkout|buy|pay|delivery|pickup|gift|subscribe|sign\s*-?up|login|log\s*in|contact|submit|send|confirm/i;
+  const safe = (e, { sameSite = false } = {}) => {
+    if (!vis(e) || e.disabled || DANGER.test(label(e))) return false;
+    const form = e.form || e.closest('form');
+    if (fillable(form)) { if (!(e.tagName === 'BUTTON' && e.getAttribute('type') === 'button')) return false; }
+    const a = e.closest('a[href]');
+    if (a) {
+      const h = a.getAttribute('href').trim();
+      if (h && !h.startsWith('#') && !/^javascript:/i.test(h)) {
+        if (!sameSite || a.target === '_blank') return false;
+        let u; try { u = new URL(h, location.href); } catch { return false; }
+        if (u.origin !== location.origin || DANGER.test(u.pathname)) return false;
+      }
+    }
+    return true;
+  };
+  const CONTROLS = 'button, a, [role="button"], input[type="button"], input[type="submit"]';
+  const pick = (box, re, o) => [...box.querySelectorAll(CONTROLS)].find((e) => re.test(label(e)) && safe(e, o));
+`;
+
 // ─── Cookie Consent / GDPR Banners ──────────────────────────────────
 
 const COOKIE_CONSENT_SELECTORS = {
@@ -27,7 +62,7 @@ const COOKIE_CONSENT_SELECTORS = {
   // TrustArc / TrustE
   trustArc: {
     banner: '.truste_box_overlay, #truste-consent-track, .truste_overlay',
-    accept: '.truste-consent-button, #truste-consent-button, .call, a.call',
+    accept: '.truste-consent-button, #truste-consent-button',
     name: 'TrustArc',
   },
   // Quantcast Choice
@@ -65,78 +100,29 @@ const COOKIE_CONSENT_SELECTORS = {
 async function resolveCookieConsent(page) {
   const result = { type: 'cookie-consent', detected: false, resolved: false, vendor: null };
 
-  for (const [key, config] of Object.entries(COOKIE_CONSENT_SELECTORS)) {
-    const hasBanner = await page.evaluate((sel) => {
-      const el = document.querySelector(sel);
-      return el && el.offsetHeight > 0;
-    }, config.banner);
-
-    if (!hasBanner) continue;
-
-    result.detected = true;
-    result.vendor = config.name;
-
-    // Try vendor-specific accept button first
-    if (config.accept) {
-      try {
-        const btn = page.locator(config.accept).first();
-        if (await btn.isVisible({ timeout: 1000 })) {
-          await btn.click();
-          await page.waitForTimeout(500);
-          result.resolved = true;
-          return result;
-        }
-      } catch {}
-    }
-
-    // Fall through to generic text-matching accept button
-    break;
-  }
-
-  // Generic text-match: find any visible button with accept/agree/consent text
-  if (result.detected || !(result.detected)) {
-    const clicked = await page.evaluate(() => {
-      const acceptPatterns = [
-        /accept\s*(all|cookies)?/i,
-        /agree/i,
-        /allow\s*(all|cookies)?/i,
-        /consent/i,
-        /got\s*it/i,
-        /i\s*understand/i,
-        /ok(ay)?/i,
-        /continue/i,
-        /dismiss/i,
-        /close/i,
-      ];
-
-      const candidates = [
-        ...document.querySelectorAll('button'),
-        ...document.querySelectorAll('a[role="button"]'),
-        ...document.querySelectorAll('[class*="cookie"] a'),
-        ...document.querySelectorAll('[class*="consent"] a'),
-        ...document.querySelectorAll('[class*="gdpr"] a'),
-      ];
-
-      for (const el of candidates) {
-        if (el.offsetHeight === 0) continue;
-        const text = (el.innerText || el.textContent || '').trim();
-        if (text.length > 50) continue; // skip paragraph-length elements
-        for (const pat of acceptPatterns) {
-          if (pat.test(text)) {
-            el.click();
-            return text;
-          }
-        }
+  const clicked = await page.evaluate(`(() => { ${SAFE}
+    const vendors = ${JSON.stringify(Object.values(COOKIE_CONSENT_SELECTORS))};
+    const ACCEPT = /^(accept|accept all|accept( all)? cookies|accept (and|&) (close|continue)|allow|allow all|allow( all)? cookies|i accept|i agree|agree|agree (and|&) (close|continue)|got it!?|i understand|ok|okay|ok,? got it)[.!]?$/i;
+    for (const v of vendors) {
+      for (const box of document.querySelectorAll(v.banner)) {
+        if (!vis(box) || box.matches('body, html')) continue;
+        if (v.accept) { const b = [...box.querySelectorAll(v.accept)].find((e) => safe(e)); if (b) { b.click(); return { vendor: v.name, text: label(b) }; } }
+        if (/cookie|privacy|consent|tracking/i.test(box.innerText || '')) { const b = pick(box, ACCEPT); if (b) { b.click(); return { vendor: v.name, text: label(b) }; } }
       }
-      return null;
-    });
-
-    if (clicked) {
-      result.detected = true;
-      result.resolved = true;
-      result.vendor = result.vendor || 'generic';
-      await page.waitForTimeout(500);
     }
+    // Any other layer that itself talks about cookies.
+    for (const box of document.querySelectorAll('div, section, aside, ' + DIALOG)) {
+      const t = box.innerText || '';
+      if (t.length > 2500 || !/cookie/i.test(t) || !blocker(box)) continue;
+      const b = pick(box, ACCEPT);
+      if (b) { b.click(); return { vendor: 'generic', text: label(b) }; }
+    }
+    return null;
+  })()`);
+
+  if (clicked) {
+    result.detected = true; result.resolved = true; result.vendor = clicked.vendor; result.text = clicked.text;
+    await page.waitForTimeout(500);
   }
 
   return result;
@@ -147,142 +133,34 @@ async function resolveCookieConsent(page) {
 async function resolveAgeGate(page) {
   const result = { type: 'age-gate', detected: false, resolved: false, method: null };
 
-  const detected = await page.evaluate(() => {
-    const body = document.body?.innerText || '';
-    const html = document.documentElement?.innerHTML || '';
-
-    const agePatterns = [
-      /are\s*you\s*(21|18)\s*(\+|or\s*older|years)/i,
-      /verify\s*(your\s*)?age/i,
-      /age\s*verification/i,
-      /must\s*be\s*(21|18)\s*(\+|or\s*older)/i,
-      /legal\s*drinking\s*age/i,
-      /enter\s*your\s*(birth|date\s*of\s*birth|birthday|dob)/i,
-      /confirm\s*(you\s*are|your\s*age)/i,
-    ];
-
-    for (const pat of agePatterns) {
-      if (pat.test(body) || pat.test(html)) return true;
+  const r = await page.evaluate(`(() => { ${SAFE}
+    const AGE = /are\\s*you\\s*(at\\s*least\\s*|over\\s*)?(21|18)|verify\\s*(your\\s*)?age|age\\s*verification|(must|have\\s*to)\\s*be\\s*(at\\s*least\\s*)?(21|18)|legal\\s*drinking\\s*age|(date\\s*of\\s*birth|birth\\s*date|birthday)|confirm\\s*your\\s*age/i;
+    const YES = /^(yes|yes,? (i am|i'm)( (over|at least))?( (18|21))?( ?\\+| or older| or over)?|i am (over |at least )?(18|21)( ?\\+| or older| or over| years old)?|i'm (over |at least )?(18|21)( ?\\+| or older| or over)?|(i am|i'm) of legal (drinking )?age|yes,? enter|enter|enter site|enter the site|(18|21)\\+)[.!]?$/i;
+    // The gate is a blocking layer, or a named age-gate element; a bar's "21 or older" note in the page is not one.
+    const boxes = [...document.querySelectorAll('[class*="age-gate"], [class*="agegate"], [class*="age-verification"], [id*="age-gate"], [id*="agegate"], [id*="age-verification"], div, section, aside, ' + DIALOG)]
+      .filter((e) => { const t = e.innerText || ''; return t.length < 1500 && AGE.test(t) && !e.matches('body, html') && (blocker(e) || (vis(e) && /age-?(gate|verification)/i.test(e.className + ' ' + e.id))); });
+    for (const box of boxes) {
+      const b = pick(box, YES, { sameSite: true });
+      if (b) { b.click(); return { method: 'click-yes', text: label(b) }; }
+      const q = (n) => box.querySelector('select[name*="' + n + '"], input[name*="' + n + '"], select[id*="' + n + '"], input[id*="' + n + '"]');
+      const set = (el, v) => { el.value = v; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); };
+      const opt = (el, vals) => { if (el.tagName !== 'SELECT') return set(el, vals[0]); const o = [...el.options].find((x) => vals.includes(x.value) || vals.includes(x.text)); if (o) set(el, o.value); };
+      const y = q('year'), m = q('month'), d = q('day'), dt = box.querySelector('input[type="date"]');
+      if (!y && !dt) continue;
+      // Never a form that also asks for anything but the birth date.
+      const form = (y || dt).form;
+      const extra = form && [...form.querySelectorAll('input, textarea')].some((i) => i !== y && i !== m && i !== d && i !== dt && (i.tagName === 'TEXTAREA' || /^(text|email|tel|password|number|search|url)$/.test(i.type)));
+      if (extra) continue;
+      if (y) { opt(y, ['1990']); if (m) opt(m, ['01', '1', 'January', 'Jan']); if (d) opt(d, ['15']); } else set(dt, '1990-01-15');
+      const go = [...box.querySelectorAll(CONTROLS)].find((e) => vis(e) && /^(enter|enter site|submit|verify|continue|confirm|go)$/i.test(label(e)) && !e.closest('a[href]:not([href^="#"])'));
+      if (go) { go.click(); return { method: 'fill-birthdate', text: label(go) }; }
     }
+    return boxes.length ? { method: null } : null;
+  })()`);
 
-    // Check for age-gate specific elements
-    if (document.querySelector('[class*="age-gate"], [class*="agegate"], [id*="age-gate"], [id*="agegate"], [class*="age-verification"], [id*="age-verification"]')) {
-      return true;
-    }
-
-    return false;
-  });
-
-  if (!detected) return result;
+  if (!r) return result;
   result.detected = true;
-
-  // Strategy 1: Click "Yes" / "I am 21+" / "Enter" button
-  const clickedYes = await page.evaluate(() => {
-    const yesPatterns = [
-      /^yes$/i,
-      /^yes[,!.\s]/i,
-      /i\s*am\s*(21|18)/i,
-      /i('m|\s*am)\s*(of\s*)?legal/i,
-      /enter\s*(site)?$/i,
-      /^enter$/i,
-      /^confirm$/i,
-      /^submit$/i,
-      /^continue$/i,
-      /^proceed$/i,
-    ];
-
-    const candidates = [
-      ...document.querySelectorAll('button'),
-      ...document.querySelectorAll('a[role="button"]'),
-      ...document.querySelectorAll('input[type="submit"]'),
-      ...document.querySelectorAll('input[type="button"]'),
-      ...document.querySelectorAll('[class*="age"] a'),
-      ...document.querySelectorAll('[class*="age"] button'),
-    ];
-
-    for (const el of candidates) {
-      if (el.offsetHeight === 0) continue;
-      const text = (el.innerText || el.value || el.textContent || '').trim();
-      for (const pat of yesPatterns) {
-        if (pat.test(text)) {
-          el.click();
-          return { method: 'click-yes', text };
-        }
-      }
-    }
-    return null;
-  });
-
-  if (clickedYes) {
-    result.resolved = true;
-    result.method = clickedYes.method;
-    await page.waitForTimeout(1500);
-    return result;
-  }
-
-  // Strategy 2: Fill in a birthdate (set to 1990-01-15 — safely over 21)
-  const filledDate = await page.evaluate(() => {
-    // Look for date inputs
-    const monthInput = document.querySelector('select[name*="month"], input[name*="month"], [id*="month"]');
-    const dayInput = document.querySelector('select[name*="day"], input[name*="day"], [id*="day"]');
-    const yearInput = document.querySelector('select[name*="year"], input[name*="year"], [id*="year"]');
-
-    if (yearInput) {
-      // Set year to 1990
-      if (yearInput.tagName === 'SELECT') {
-        const opt = [...yearInput.options].find(o => o.value === '1990' || o.text === '1990');
-        if (opt) { yearInput.value = opt.value; yearInput.dispatchEvent(new Event('change', { bubbles: true })); }
-      } else {
-        yearInput.value = '1990';
-        yearInput.dispatchEvent(new Event('input', { bubbles: true }));
-      }
-
-      if (monthInput) {
-        if (monthInput.tagName === 'SELECT') {
-          const opt = [...monthInput.options].find(o => o.value === '1' || o.value === '01' || o.text === 'January' || o.text === 'Jan');
-          if (opt) { monthInput.value = opt.value; monthInput.dispatchEvent(new Event('change', { bubbles: true })); }
-        } else {
-          monthInput.value = '01';
-          monthInput.dispatchEvent(new Event('input', { bubbles: true }));
-        }
-      }
-
-      if (dayInput) {
-        if (dayInput.tagName === 'SELECT') {
-          const opt = [...dayInput.options].find(o => o.value === '15' || o.text === '15');
-          if (opt) { dayInput.value = opt.value; dayInput.dispatchEvent(new Event('change', { bubbles: true })); }
-        } else {
-          dayInput.value = '15';
-          dayInput.dispatchEvent(new Event('input', { bubbles: true }));
-        }
-      }
-
-      return true;
-    }
-
-    // Single date input (HTML5 date picker)
-    const dateInput = document.querySelector('input[type="date"]');
-    if (dateInput) {
-      dateInput.value = '1990-01-15';
-      dateInput.dispatchEvent(new Event('input', { bubbles: true }));
-      dateInput.dispatchEvent(new Event('change', { bubbles: true }));
-      return true;
-    }
-
-    return false;
-  });
-
-  if (filledDate) {
-    // Now click submit
-    await page.evaluate(() => {
-      const submit = document.querySelector('[class*="age"] button[type="submit"], [class*="age"] input[type="submit"], [id*="age"] button[type="submit"], form button[type="submit"], form input[type="submit"]');
-      if (submit) submit.click();
-    });
-    result.resolved = true;
-    result.method = 'fill-birthdate';
-    await page.waitForTimeout(1500);
-  }
-
+  if (r.method) { result.resolved = true; result.method = r.method; result.text = r.text; await page.waitForTimeout(1500); }
   return result;
 }
 
@@ -291,71 +169,24 @@ async function resolveAgeGate(page) {
 async function resolveNewsletterPopup(page) {
   const result = { type: 'newsletter-popup', detected: false, resolved: false };
 
-  const resolved = await page.evaluate(() => {
-    // Detect modal/overlay patterns with email signup
-    const overlays = document.querySelectorAll(
-      '[class*="modal"], [class*="popup"], [class*="overlay"], [class*="lightbox"], [role="dialog"], [aria-modal="true"]'
-    );
-
-    for (const overlay of overlays) {
-      if (overlay.offsetHeight === 0) continue;
-
-      const text = overlay.innerText || '';
-      const hasEmailAsk = /newsletter|subscribe|sign\s*up|email|inbox|updates|join\s*(our|the)\s*(list|community|club)/i.test(text);
-      const hasEmailInput = overlay.querySelector('input[type="email"], input[name*="email"]');
-
-      if (!hasEmailAsk && !hasEmailInput) continue;
-
-      // Found a newsletter popup — try to close it
-      const closeSelectors = [
-        // Close button patterns
-        'button[class*="close"]',
-        '[class*="close"] button',
-        'button[aria-label*="close" i]',
-        'button[aria-label*="dismiss" i]',
-        '[class*="close-btn"]',
-        '[class*="dismiss"]',
-        '.modal-close',
-        'button.close',
-        // X button (icon-based)
-        'button svg', // often an X icon
-        '[class*="icon-close"]',
-      ];
-
-      for (const sel of closeSelectors) {
-        const btn = overlay.querySelector(sel);
-        if (btn && btn.offsetHeight > 0) {
-          btn.click();
-          return 'close-button';
-        }
-      }
-
-      // Try clicking "No thanks" type buttons
-      const buttons = overlay.querySelectorAll('button, a');
-      for (const btn of buttons) {
-        const btnText = (btn.innerText || '').trim().toLowerCase();
-        if (/no\s*thanks|not\s*now|maybe\s*later|skip|dismiss|close|no,?\s*i/i.test(btnText)) {
-          btn.click();
-          return 'no-thanks';
-        }
-      }
-
-      // Last resort: click the overlay backdrop
-      const backdrop = document.querySelector('.modal-backdrop, [class*="overlay-bg"], [class*="backdrop"]');
-      if (backdrop) {
-        backdrop.click();
-        return 'backdrop-click';
-      }
-
+  const resolved = await page.evaluate(`(() => { ${SAFE}
+    const NO = /^(no,? thanks?|no,? thank you|not now|maybe later|dismiss|close|close (this )?(popup|window|dialog)|[×✕✖x])$/i;
+    const boxes = [...document.querySelectorAll('[class*="modal"], [class*="popup"], [class*="lightbox"], ' + DIALOG)].filter((e) => blocker(e));
+    for (const box of boxes) {
+      const t = box.innerText || '';
+      if (!/newsletter|subscribe|sign\\s*up|email|inbox|join\\s*(our|the)\\s*(list|community|club)/i.test(t) && !box.querySelector('input[type="email"]')) continue;
+      const x = [...box.querySelectorAll('button[aria-label], [role="button"][aria-label]')].find((e) => /^(close|dismiss)( (this )?(popup|dialog|modal|window))?$/i.test(e.getAttribute('aria-label').trim()) && safe(e))
+        || pick(box, NO);
+      if (x) { x.click(); return label(x) || 'close-button'; }
       return 'detected-but-unresolved';
     }
-
     return null;
-  });
+  })()`);
 
   if (resolved) {
     result.detected = true;
     result.resolved = resolved !== 'detected-but-unresolved';
+    if (result.resolved) result.text = resolved;
     await page.waitForTimeout(500);
   }
 
@@ -369,75 +200,18 @@ async function resolveNewsletterPopup(page) {
 async function resolveGenericOverlay(page) {
   const result = { type: 'overlay', detected: false, resolved: false, what: null };
 
-  const resolved = await page.evaluate(() => {
-    // Find elements covering the viewport
-    const viewportW = window.innerWidth;
-    const viewportH = window.innerHeight;
-
-    // Check for fixed/sticky overlays covering significant screen area
-    const allElements = document.querySelectorAll('*');
-    const overlays = [];
-
-    for (const el of allElements) {
-      const style = getComputedStyle(el);
-      if (style.position !== 'fixed' && style.position !== 'sticky') continue;
-      if (style.display === 'none' || style.visibility === 'hidden') continue;
-
-      const rect = el.getBoundingClientRect();
-      const area = rect.width * rect.height;
-      const viewportArea = viewportW * viewportH;
-
-      // Overlay covers >30% of viewport
-      if (area > viewportArea * 0.3) {
-        overlays.push(el);
-      }
+  const resolved = await page.evaluate(`(() => { ${SAFE}
+    const OUT = /^(continue to (the )?(site|website)|no,? thanks?|not now|maybe later|dismiss|close|got it!?|[×✕✖])$/i;
+    const big = innerWidth * innerHeight * 0.3;
+    for (const box of document.querySelectorAll('body *')) {
+      if (!blocker(box)) continue;
+      const p = getComputedStyle(box).position; if (p !== 'fixed' && p !== 'sticky') continue;
+      const r = box.getBoundingClientRect(); if (r.width * r.height <= big) continue;
+      const b = pick(box, OUT) || [...box.querySelectorAll('button[aria-label], [role="button"][aria-label]')].find((e) => /^(close|dismiss)( (this )?(popup|dialog|modal|window))?$/i.test(e.getAttribute('aria-label').trim()) && safe(e));
+      if (b) { b.click(); return label(b) || 'aria-close'; }
     }
-
-    if (overlays.length === 0) return null;
-
-    for (const overlay of overlays) {
-      const text = (overlay.innerText || '').toLowerCase();
-
-      // Skip if it looks like actual site content (nav, header, footer)
-      if (overlay.tagName === 'NAV' || overlay.tagName === 'HEADER') continue;
-      if (overlay.classList.contains('nav') || overlay.classList.contains('header')) continue;
-
-      // Look for dismiss patterns
-      const dismissPatterns = [
-        /continue\s*(to\s*(site|reading|browsing))?/i,
-        /no\s*thanks/i,
-        /not\s*now/i,
-        /maybe\s*later/i,
-        /skip/i,
-        /dismiss/i,
-        /close/i,
-        /got\s*it/i,
-        /×|✕|✖/,  // × symbols
-      ];
-
-      const buttons = overlay.querySelectorAll('button, a, [role="button"]');
-      for (const btn of buttons) {
-        const btnText = (btn.innerText || btn.textContent || '').trim();
-        if (btnText.length > 50) continue;
-
-        for (const pat of dismissPatterns) {
-          if (pat.test(btnText)) {
-            btn.click();
-            return btnText;
-          }
-        }
-      }
-
-      // Try close buttons by aria-label
-      const closeBtn = overlay.querySelector('[aria-label*="close" i], [aria-label*="dismiss" i]');
-      if (closeBtn) {
-        closeBtn.click();
-        return 'aria-close';
-      }
-    }
-
     return null;
-  });
+  })()`);
 
   if (resolved) {
     result.detected = true;
@@ -599,6 +373,7 @@ async function blockGeolocationPrompt(context) {
  */
 export async function resolveObstacles(page, opts = {}) {
   const obstacles = [];
+  const startUrl = page.url();
 
   // 1. Cookie consent (most common, run first)
   const cookie = await resolveCookieConsent(page);
@@ -623,6 +398,15 @@ export async function resolveObstacles(page, opts = {}) {
   // 6. Generic overlays (catch-all, run last)
   const overlay = await resolveGenericOverlay(page);
   if (overlay.detected) obstacles.push(overlay);
+
+  // Belt and braces: if a click left the page, go back to the page that was asked for.
+  // An age gate may move within the same site; nothing else may.
+  const path = (u) => { try { const x = new URL(u); return x.origin + x.pathname; } catch { return u; } };
+  const origin = (u) => { try { return new URL(u).origin; } catch { return u; } };
+  if (/^https?:/.test(startUrl) && path(page.url()) !== path(startUrl) && !(age.resolved && origin(page.url()) === origin(startUrl))) {
+    console.error(`[obstacles] a click left the page (${page.url()}), returning to ${startUrl}`);
+    await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+  }
 
   const totalDetected = obstacles.length;
   const totalResolved = obstacles.filter(o => o.resolved).length;
