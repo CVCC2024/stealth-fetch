@@ -1,0 +1,197 @@
+# stealth-fetch
+
+Free, zero-credit browser fetch pipeline. Handles JS-rendered pages, Cloudflare challenges, captchas, cookie banners, age gates, popups, rate limits, and more — all without paying per-page API credits.
+
+Built on [Patchright](https://github.com/AjaxRu/patchright) (MIT-licensed patched Playwright that fixes the CDP automation leak).
+
+## What it does
+
+| Feature | Module | Cost |
+|---------|--------|------|
+| JS-rendered page fetch | `stealth-fetch.mjs` | Free |
+| Cloudflare / Turnstile / reCAPTCHA / hCaptcha | `captcha-solver.mjs` | Free (auto-click) or ~$0.002/solve (API fallback) |
+| Cookie banners, age gates, newsletter popups, overlays | `obstacle-resolver.mjs` | Free |
+| Crawl mode (follow links with depth limit) | `stealth-extras.mjs` | Free |
+| Sitemap discovery (robots.txt + sitemap.xml) | `stealth-extras.mjs` | Free |
+| Clean text / Markdown extraction | `stealth-extras.mjs` | Free |
+| Screenshots (full page or viewport) | `stealth-extras.mjs` | Free |
+| Firecrawl-compatible output format | `stealth-fetch-bridge.mjs` | Free |
+| HTTP/2 fallback for buggy servers | `stealth-fetch.mjs` | Free |
+| Headed escalation (optional) | `stealth-fetch-bridge.mjs` | Free |
+
+## Install
+
+```bash
+npm install
+npx patchright install chromium
+```
+
+## Quick start
+
+### Single page
+
+```javascript
+import { stealthRead } from 'stealth-fetch/bridge';
+
+const result = await stealthRead('https://example.com');
+console.log(result.ok, result.text, result.links);
+```
+
+### Batch fetch
+
+```javascript
+import { stealthReadBatch } from 'stealth-fetch/bridge';
+
+const results = await stealthReadBatch([
+  'https://site-a.com',
+  'https://site-b.com',
+  'https://site-c.com',
+], { minDelayMs: 2000, maxDelayMs: 6000 });
+
+for (const [url, r] of results) {
+  console.log(url, r.ok, r.text.length);
+}
+```
+
+### Crawl a site
+
+```javascript
+import { crawl } from 'stealth-fetch/extras';
+
+const pages = await crawl('https://example.com', {
+  maxDepth: 2,
+  maxPages: 20,
+  sameDomain: true,
+});
+
+for (const p of pages) {
+  console.log(`[depth ${p.depth}] ${p.url} — ${p.text?.length || 0} chars`);
+}
+```
+
+### Discover all URLs (sitemap + crawl)
+
+```javascript
+import { mapSite } from 'stealth-fetch/extras';
+
+const urls = await mapSite('https://example.com', { maxUrls: 200 });
+console.log(`Found ${urls.length} URLs`);
+```
+
+### CLI
+
+```bash
+# Single page
+node stealth-fetch-bridge.mjs https://example.com
+
+# Multiple pages
+node stealth-fetch-bridge.mjs https://site-a.com https://site-b.com
+
+# With headed escalation (opens a browser window if headless fails)
+node stealth-fetch-bridge.mjs --headed https://example.com
+
+# Raw stealth-fetch (JSON output with full details)
+node stealth-fetch.mjs https://example.com
+```
+
+## Architecture
+
+```
+httpGet (plain HTTP, free)
+  ↓ fails?
+stealth-fetch (Patchright headless, free)
+  ↓ captcha?  → auto-click → API solver fallback
+  ↓ obstacle? → cookie banner / age gate / popup / overlay resolver
+  ↓ HTTP/2 error? → automatic HTTP/1.1 fallback
+  ↓ still blocked?
+stealth-fetch headed (optional, via Ego Lite or system Chrome)
+  ↓ still blocked?
+Firecrawl / Apify (paid, last resort)
+```
+
+## Modules
+
+### stealth-fetch.mjs
+Core browser fetch. Creates sandboxed Patchright sessions with randomized fingerprints (viewport, user agent, timezone, locale). Handles navigation, content extraction, and automatic HTTP/2 fallback.
+
+**Exports:** `createSession()`, `stealthFetch()`, `batchFetch()`
+
+### captcha-solver.mjs
+Detects and solves Cloudflare challenges, Turnstile, reCAPTCHA v2/v3, and hCaptcha. Free auto-click first, then optional API solver (CapSolver/2Captcha) for hard blocks.
+
+**Exports:** `detectCaptcha()`, `handleCaptcha()`, `autoSolve()`, `apiSolve()`
+
+### obstacle-resolver.mjs
+Resolves non-captcha content blockers: cookie consent (OneTrust, CookieBot, TrustArc, Quantcast, Civic, Osano, Complianz + generic), age gates, newsletter popups, generic overlays, anti-adblock walls, rate limits, waiting rooms, and geolocation prompts.
+
+**Exports:** `resolveObstacles()`, `preflightContext()`, `resolveCookieConsent()`, `resolveAgeGate()`, `resolveNewsletterPopup()`, `resolveGenericOverlay()`, `resolveAntiAdblock()`, `checkRateLimit()`, `resolveWaitingRoom()`, `blockGeolocationPrompt()`
+
+### stealth-extras.mjs
+Firecrawl-equivalent features: recursive crawling with depth limits, sitemap discovery via robots.txt + sitemap.xml, clean text extraction, DOM-to-Markdown conversion, and screenshot capture.
+
+**Exports:** `extractCleanText()`, `extractMarkdown()`, `screenshot()`, `crawl()`, `discoverUrls()`, `mapSite()`
+
+### stealth-fetch-bridge.mjs
+Pipeline adapter that converts stealth-fetch output to Firecrawl-compatible format (`{ ok, http, text, title, links, images, meta }`). Includes headed escalation path and batch mode.
+
+**Exports:** `stealthRead()`, `stealthReadBatch()`
+
+## Configuration
+
+### Environment variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `STEALTH_HEADED_BROWSER` | Ego Lite path, then bundled Chromium | Path to headed browser executable |
+| `CAPSOLVER_API_KEY` | — | CapSolver API key for hard captchas |
+| `TWOCAPTCHA_API_KEY` | — | 2Captcha API key (alternative solver) |
+
+### Session options
+
+```javascript
+const { context, cleanup } = await createSession({
+  visible: false,       // true = headed mode (debugging)
+  viewport: { width: 1920, height: 1080 },
+  userAgent: '...',     // override randomized UA
+  locale: 'en-US',
+  timezone: 'America/Chicago',
+});
+```
+
+## Output format (bridge)
+
+```json
+{
+  "ok": true,
+  "http": 200,
+  "text": "Page content as plain text...",
+  "title": "Page Title",
+  "markdown": "Page content...",
+  "links": [{ "url": "https://...", "text": "Link text" }],
+  "images": [],
+  "meta": {
+    "statusCode": 200,
+    "via": "stealth+obstacles(1)",
+    "captcha": null,
+    "obstacles": { "totalDetected": 1, "totalResolved": 1 },
+    "creditsUsed": 0
+  }
+}
+```
+
+## What it replaces
+
+| Paid service | Credits/cost | stealth-fetch equivalent |
+|-------------|-------------|------------------------|
+| Firecrawl scrape | 1 credit/page | `stealthRead()` |
+| Firecrawl crawl | 1 credit/page | `crawl()` |
+| Firecrawl map | 1 credit/call | `mapSite()` |
+| Firecrawl markdown | included | `extractMarkdown()` |
+| Firecrawl screenshot | included | `screenshot()` |
+| Apify (non-Meta/Google) | $0.25-5/1k pages | `batchFetch()` |
+
+**Keep Apify for:** Facebook, Instagram, heavy Google Search (Meta's anti-bot is enterprise-grade; Google rate-limits aggressively).
+
+## License
+
+MIT

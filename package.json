@@ -1,0 +1,44 @@
+{
+  "name": "stealth-fetch",
+  "version": "1.0.0",
+  "description": "Free, zero-credit browser fetch pipeline with captcha solving, obstacle resolution, crawling, and Firecrawl-compatible output",
+  "type": "module",
+  "exports": {
+    ".": "./index.mjs",
+    "./stealth-fetch": "./stealth-fetch.mjs",
+    "./captcha-solver": "./captcha-solver.mjs",
+    "./obstacle-resolver": "./obstacle-resolver.mjs",
+    "./extras": "./stealth-extras.mjs",
+    "./bridge": "./stealth-fetch-bridge.mjs"
+  },
+  "main": "index.mjs",
+  "bin": {
+    "stealth-fetch": "./stealth-fetch.mjs",
+    "stealth-bridge": "./stealth-fetch-bridge.mjs"
+  },
+  "scripts": {
+    "test": "node test-obstacles.mjs",
+    "test:captcha": "node test-captcha.mjs"
+  },
+  "keywords": [
+    "web-scraping",
+    "stealth",
+    "patchright",
+    "captcha",
+    "cloudflare",
+    "turnstile",
+    "recaptcha",
+    "hcaptcha",
+    "crawl",
+    "sitemap",
+    "firecrawl-alternative"
+  ],
+  "author": "CVCC2024",
+  "license": "MIT",
+  "dependencies": {
+    "patchright": "1.64.3"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
