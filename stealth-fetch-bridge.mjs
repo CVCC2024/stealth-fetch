@@ -60,9 +60,15 @@ function toPipelineFormat(result) {
     markdown: result.text || '', // stealth-fetch returns plaintext; pipeline uses mdText() on markdown
     links: (result.links || []).map(l => ({ url: l.href, text: l.text })),
     images: [],
+    finalUrl: result.finalUrl || result.url || null,
     meta: {
       statusCode: result.status,
       via: result.via,
+      finalUrl: result.finalUrl || result.url || null,
+      fullLength: result.fullLength ?? (result.text?.length || 0),
+      truncated: !!result.truncated,
+      linksTotal: result.linksTotal ?? (result.links?.length || 0),
+      linksTruncated: !!result.linksTruncated,
       captcha: result.captcha,
       obstacles: result.obstacles,
       creditsUsed: 0,
@@ -85,6 +91,7 @@ export async function stealthRead(url, opts = {}) {
       timeout: opts.timeout || 30000,
       waitAfterLoad: opts.waitAfterLoad || 5000,
       captchaApiKey: opts.captchaApiKey || null,
+      maxChars: opts.maxChars, maxLinks: opts.maxLinks,
     });
 
     const formatted = toPipelineFormat(result);
@@ -144,6 +151,7 @@ async function stealthReadHeaded(url, opts = {}) {
       timeout: opts.timeout || 45000,
       waitAfterLoad: opts.waitAfterLoad || 7000,
       captchaApiKey: opts.captchaApiKey || null,
+      maxChars: opts.maxChars, maxLinks: opts.maxLinks,
     });
 
     const formatted = toPipelineFormat(result);
@@ -186,6 +194,7 @@ export async function stealthReadBatch(urls, opts = {}) {
         timeout: opts.timeout || 30000,
         waitAfterLoad: opts.waitAfterLoad || 5000,
         captchaApiKey: opts.captchaApiKey || null,
+      maxChars: opts.maxChars, maxLinks: opts.maxLinks,
       });
 
       const formatted = toPipelineFormat(result);

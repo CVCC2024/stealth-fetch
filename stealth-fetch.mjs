@@ -87,6 +87,46 @@ export async function createSession(opts = {}) {
 }
 
 /**
+ * Page text and links, shared by stealthFetch and its HTTP/1.1 fallback so the two cannot drift.
+ * Limits (opts.maxChars, default 60,000; opts.maxLinks, default 1,000): a rendered restaurant page
+ * (Popmenu, Toast) runs about 40,000 characters, so the old 15,000 cut dropped happy hour sections and
+ * footer dates; 60,000 matches the Avēre callers' own page cap. Links are http(s) only and de-duplicated
+ * (desktop, mobile and footer menus repeat them 2-4x) before the 1,000 cap, so a chain's full location
+ * list survives. A link with no visible text (a hidden dropdown or an image link) keeps its textContent,
+ * aria-label, title or image alt instead of being dropped. truncated / fullLength / linksTotal /
+ * linksTruncated say when a cap was hit; finalUrl is the address after any redirect.
+ */
+async function extractPage(page, url, opts = {}) {
+  const maxChars = opts.maxChars ?? 60_000;
+  const maxLinks = opts.maxLinks ?? 1_000;
+  const title = await page.title();
+  const rawText = await page.evaluate(() => document.body?.innerText || '');
+  const fullLength = rawText.length;
+  const truncated = maxChars > 0 && fullLength > maxChars;
+  const text = truncated ? rawText.substring(0, maxChars) : rawText;
+  const rawLinks = await page.evaluate(() => {
+    const map = new Map();
+    for (const a of document.querySelectorAll('a[href]')) {
+      const href = a.href;
+      if (!href || !/^https?:/i.test(href)) continue;
+      const key = href.replace(/#.*$/, '');
+      const text = (a.innerText || a.textContent || a.getAttribute('aria-label') || a.getAttribute('title') || a.querySelector('img')?.alt || '')
+        .replace(/\s+/g, ' ').trim().slice(0, 120);
+      const prev = map.get(key);
+      if (!prev) map.set(key, { href: key, text });
+      else if (!prev.text && text) prev.text = text;
+    }
+    return [...map.values()];
+  });
+  const linksTotal = rawLinks.length;
+  const linksTruncated = maxLinks > 0 && linksTotal > maxLinks;
+  const links = linksTruncated ? rawLinks.slice(0, maxLinks) : rawLinks;
+  let finalUrl = url;
+  try { finalUrl = page.url() || url; } catch {}
+  return { title, text, fullLength, truncated, links, linksTotal, linksTruncated, finalUrl };
+}
+
+/**
  * Fallback fetch for servers with broken HTTP/2.
  * Spins up a temporary context with --disable-http2 and fetches one URL.
  */
@@ -152,27 +192,22 @@ async function stealthFetchHttp1Fallback(url, opts = {}) {
     });
     await page.waitForTimeout(1000);
 
-    const title = await page.title();
-    const text = await page.evaluate(() => document.body.innerText);
-    const links = await page.evaluate(() =>
-      Array.from(document.querySelectorAll('a'))
-        .map(a => ({ href: a.href, text: (a.innerText || '').trim() }))
-        .filter(l => l.text && l.href)
-    );
+    const pg = await extractPage(page, url, opts);
 
     let via = 'stealth';
     if (captchaResult.detected && captchaResult.solved) via = 'stealth+autosolve';
+    // an unsolved captcha is blocked here too (it was tagged as a plain read on this path)
+    else if (captchaResult.detected && !captchaResult.solved) via = 'stealth-blocked';
     if (obstacleResult.totalResolved > 0) via += `+obstacles(${obstacleResult.totalResolved})`;
 
     return {
-      url, status: response?.status() || null, title,
-      text: text.substring(0, 15000), links: links.slice(0, 200),
+      url, status: response?.status() || null, ...pg,
       error: null, via,
       captcha: captchaResult.detected ? captchaResult : null,
       obstacles: obstacleResult.totalDetected > 0 ? obstacleResult : null,
     };
   } catch (err) {
-    return { url, status: null, title: null, text: null, links: [], error: err.message, via: 'stealth-error', captcha: null, obstacles: null };
+    return { url, finalUrl: null, status: null, title: null, text: null, fullLength: 0, truncated: false, links: [], linksTotal: 0, linksTruncated: false, error: err.message, via: 'stealth-error', captcha: null, obstacles: null };
   } finally {
     await page.close();
     try { await context.close(); } catch {}
@@ -182,7 +217,8 @@ async function stealthFetchHttp1Fallback(url, opts = {}) {
 
 /**
  * Fetch a single URL with the stealth browser.
- * Returns { url, text, links, title, status, error, via, captcha }.
+ * Returns { url, finalUrl, text, fullLength, truncated, links, linksTotal, linksTruncated, title, status, error, via, captcha }.
+ * opts.maxChars (default 60,000) and opts.maxLinks (default 1,000) cap text and links: see extractPage.
  *
  * Captcha handling: after initial page load, checks for Cloudflare challenges,
  * Turnstile, reCAPTCHA, and hCaptcha. Attempts free auto-solve first (wait +
@@ -287,13 +323,7 @@ export async function stealthFetch(context, url, opts = {}) {
 
     await page.waitForTimeout(1000);
 
-    const title = await page.title();
-    const text = await page.evaluate(() => document.body.innerText);
-    const links = await page.evaluate(() =>
-      Array.from(document.querySelectorAll('a'))
-        .map(a => ({ href: a.href, text: (a.innerText || '').trim() }))
-        .filter(l => l.text && l.href)
-    );
+    const pg = await extractPage(page, url, opts);
 
     // Determine the fetch method tag for the pipeline log
     let via = 'stealth';
@@ -309,9 +339,7 @@ export async function stealthFetch(context, url, opts = {}) {
     return {
       url,
       status: response?.status() || null,
-      title,
-      text: text.substring(0, 15000),
-      links: links.slice(0, 200),
+      ...pg,
       error: null,
       via,
       captcha: captchaResult.detected ? captchaResult : null,
@@ -320,10 +348,15 @@ export async function stealthFetch(context, url, opts = {}) {
   } catch (err) {
     return {
       url,
+      finalUrl: null,
       status: null,
       title: null,
       text: null,
+      fullLength: 0,
+      truncated: false,
       links: [],
+      linksTotal: 0,
+      linksTruncated: false,
       error: err.message,
       via: 'stealth-error',
       captcha: null,
