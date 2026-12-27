@@ -22,7 +22,53 @@ const CAPTCHA_TYPES = {
  * Detect what captcha (if any) is on the page.
  * Returns { type, siteKey, pageUrl, details }.
  */
-export async function detectCaptcha(page) {
+// A Cloudflare challenge on screen, by any of its markers. One predicate for detection and for "is it gone yet"
+// (Neon plan 1.3: the solver checked three of the markers detection used, so a page found by cType or
+// challenge-stage counted as solved after one second). The challenge-platform iframe alone is NOT a marker: an
+// ordinary page with a Turnstile widget carries it too.
+const CF_CHALLENGE_JS = () => {
+  const title = document.title || '';
+  if (title.includes('Just a moment')) return true;
+  if (document.querySelector('#cf-challenge-running, .cf-browser-verification, #challenge-running, [id*="challenge-stage"]')) return true;
+  return /cType:\s*'(?:non-interactive|managed|interactive)'/.test((document.documentElement?.innerHTML || '').slice(0, 300000));
+};
+// Cloudflare's "you have been blocked" page: nothing to solve, stop at once.
+const CF_HARD_BLOCK_JS = () => {
+  if (document.querySelector('#cf-error-details')) return true;
+  const title = document.title || '';
+  if (/Attention Required! \| Cloudflare/i.test(title)) return true;
+  const t = document.body?.innerText || '';
+  return t.length < 3000 && /Sorry, you have been blocked|Error 1020|You are unable to access/i.test(t);
+};
+
+export async function detectCaptcha(page, { status = null } = {}) {
+  const found0 = await detectCaptchaType(page);
+  if (!found0.type) return { ...found0, blocking: false };
+  // Blocking or embedded (Neon plan 1.2). A Cloudflare challenge always blocks; an invisible reCAPTCHA v3 never
+  // does. A Turnstile / reCAPTCHA v2 / hCaptcha widget blocks unless the page is readable around it: it sits in
+  // an ordinary form (email, name, message) with 300+ characters outside the form, or the page has 600+
+  // characters and 80+ words with no "verify you are human" wording. Any HTTP status of 400 or more blocks.
+  let blocking = true;
+  if (found0.type === 'recaptcha-v3') blocking = false;
+  else if (found0.type !== 'cloudflare-challenge' && !((status || 0) >= 400)) {
+    const ctx = await page.evaluate((type) => {
+      const sel = type === 'turnstile' ? '.cf-turnstile, iframe[src*="challenges.cloudflare.com"], input[name="cf-turnstile-response"]'
+        : type === 'recaptcha-v2' ? '.g-recaptcha, iframe[src*="recaptcha/api2"]' : '.h-captcha, iframe[src*="hcaptcha.com"]';
+      const w = document.querySelector(sel);
+      const form = w ? w.closest('form') : null;
+      const fields = form ? form.querySelectorAll('input[type="email"], textarea, input[name*="name" i], input[name*="email" i], input[name*="phone" i], input[name*="message" i], input[name*="subscribe" i]').length : 0;
+      const body = document.body?.innerText || '';
+      const outside = form ? body.replace(form.innerText || '', '') : body;
+      const words = (body.match(/[A-Za-z]{2,}/g) || []).length;
+      const gate = /just a moment|verify (?:you are|you're) (?:a )?human|security check|access denied|checking your browser|complete the (?:security )?check|security verification/i.test(`${document.title}\n${body.slice(0, 2000)}`);
+      return { inForm: !!form && fields > 0, outsideLen: outside.trim().length, len: body.trim().length, words, gate };
+    }, found0.type).catch(() => null);
+    if (ctx && !ctx.gate && ((ctx.inForm && ctx.outsideLen >= 300) || (ctx.len >= 600 && ctx.words >= 80))) blocking = false;
+  }
+  return { ...found0, blocking };
+}
+
+async function detectCaptchaType(page) {
   const result = await page.evaluate(() => {
     const found = { type: null, siteKey: null, details: {} };
 
@@ -118,6 +164,35 @@ export async function detectCaptcha(page) {
 }
 
 /**
+ * A firewall page that no click will pass (Neon plan 1.7): Cloudflare's block page, PerimeterX, DataDome,
+ * Akamai, Imperva, AWS WAF, Wordfence, Sucuri, ModSecurity. Returns { vendor, solvable: false, reason } or null.
+ * Text templates count only on a short page (under 3,000 characters), so a real menu page whose footer says
+ * "protected by Wordfence" is never a wall; a vendor's own block element or header counts at any length, the
+ * headers only with a refusing status.
+ */
+export async function detectWall(page, response, pg = {}) {
+  let status = null, h = {};
+  try { status = response ? response.status() : null; h = response ? response.headers() : {}; } catch {}
+  const text = String(pg.text || ''), t = `${pg.title || ''}\n${text}`, short = text.length < 3000, refused = (status || 0) >= 400;
+  const dom = await page.evaluate(() => {
+    const html = (document.documentElement?.innerHTML || '').slice(0, 300000);
+    return { px: !!document.querySelector('#px-captcha'), cfErr: !!document.querySelector('#cf-error-details'),
+      dd: !!document.querySelector('iframe[src*="captcha-delivery.com"], script[src*="captcha-delivery.com"]'), inc: /_Incapsula_Resource/.test(html) };
+  }).catch(() => ({}));
+  const wall = (vendor, reason) => ({ vendor, solvable: false, reason });
+  if (dom.cfErr || (short && /sorry, you have been blocked|attention required! \| cloudflare|error 1020/i.test(t))) return wall('cloudflare-block', 'Cloudflare block page');
+  if (dom.px || (refused && Object.keys(h).some((k) => k.startsWith('x-px'))) || (short && /press & hold|px-captcha|perimeterx/i.test(t))) return wall('perimeterx', 'PerimeterX / HUMAN challenge');
+  if (dom.dd || (refused && h['x-datadome']) || (short && /geo\.captcha-delivery\.com|datadome/i.test(t))) return wall('datadome', 'DataDome challenge');
+  if ((short || refused) && /reference\s*#\s*[0-9a-f]+\.[0-9a-f.]+/i.test(t) && /access denied|edgesuite/i.test(t)) return wall('akamai', 'Akamai Access Denied');
+  if (dom.inc || (short && /incapsula incident id|request unsuccessful\. incapsula/i.test(t))) return wall('imperva', 'Imperva / Incapsula');
+  if ((refused && h['x-amzn-waf-action']) || (short && /awswaf|aws-waf-token/i.test(t))) return wall('aws-waf', 'AWS WAF challenge');
+  if (short && /generated by wordfence|your access to this site has been limited by the site owner/i.test(t)) return wall('wordfence', 'Wordfence block');
+  if ((refused && h['x-sucuri-id']) || (short && /sucuri website firewall|sucuri cloudproxy|access denied - sucuri/i.test(t))) return wall('sucuri', 'Sucuri firewall');
+  if (short && /not acceptable!/i.test(t) && /appropriate representation of the requested resource/i.test(t)) return wall('modsecurity', 'ModSecurity 406');
+  return null;
+}
+
+/**
  * Attempt free auto-solve (no API needed).
  * Works for managed Cloudflare challenges and Turnstile checkboxes.
  * Returns { solved, method, waitMs }.
@@ -170,52 +245,41 @@ export async function clickChallengeBox(page) {
 }
 
 async function solveCloudflareChallenge(page, maxWait) {
-  // Cloudflare managed challenges often auto-pass after a few seconds
-  // if the browser looks legitimate. Wait and check for redirect.
-  const startUrl = page.url();
+  // Done only when neither the challenge nor a block page is on screen (Neon plan 1.3). An address change is not
+  // proof (it may be a token URL or the block page); a check made mid-navigation is retried, not fatal.
   const pollInterval = 1000;
   let elapsed = 0;
   let boxClicks = 0;
+  const check = async (fn) => {
+    try { return await page.evaluate(fn); } catch (e) {
+      if (/Execution context was destroyed|navigat|Target closed/i.test(String(e?.message || e))) return null;
+      throw e;
+    }
+  };
 
   while (elapsed < maxWait) {
     await page.waitForTimeout(pollInterval);
     elapsed += pollInterval;
+    try { await page.waitForLoadState('domcontentloaded', { timeout: 2000 }); } catch {}
 
-    // Check if we got redirected (challenge passed)
-    const currentUrl = page.url();
-    if (currentUrl !== startUrl) {
-      return { solved: true, method: 'cf-auto-pass', waitMs: elapsed };
-    }
+    if (await check(CF_HARD_BLOCK_JS)) return { solved: false, method: 'cf-hard-block', waitMs: elapsed };
+    const still = await check(CF_CHALLENGE_JS);
+    if (still === null) continue;
+    if (!still) return { solved: true, method: 'cf-auto-pass', waitMs: elapsed };
 
-    // Check if the challenge page is gone
-    const stillChallenge = await page.evaluate(() => {
-      return !!(
-        document.title.includes('Just a moment') ||
-        document.querySelector('#cf-challenge-running') ||
-        document.querySelector('#challenge-running')
-      );
-    });
-
-    if (!stillChallenge) {
-      return { solved: true, method: 'cf-auto-pass', waitMs: elapsed };
-    }
-
-    // Try clicking the Turnstile checkbox if it appeared
+    // Try clicking the Turnstile checkbox if it appeared (Patchright's locator reaches a closed shadow root,
+    // Phase 0 probe 27 Dec); else by position, at most 3 times
     let clicked = false;
     try {
-      const turnstileFrame = page.frameLocator(
-        'iframe[src*="challenges.cloudflare.com"]'
-      );
-      const checkbox = turnstileFrame.locator(
-        'input[type="checkbox"], .mark'
-      );
+      const turnstileFrame = page.frameLocator('iframe[src*="challenges.cloudflare.com"]');
+      const checkbox = turnstileFrame.locator('input[type="checkbox"], .mark');
       if (await checkbox.isVisible({ timeout: 500 })) {
         await checkbox.click();
         clicked = true;
         await page.waitForTimeout(2000);
+        elapsed += 2000;
       }
     } catch {}
-    // the locator cannot see into a closed shadow root: click the box by position, at most 3 times
     if (!clicked && boxClicks < 3 && await clickChallengeBox(page)) {
       boxClicks++;
       await page.waitForTimeout(2000);
@@ -696,7 +760,7 @@ async function apiSolveHcaptcha(page, captchaInfo, apiKey, provider) {
  * Returns { detected, type, solved, method, cost, waitMs }.
  */
 export async function handleCaptcha(page, opts = {}) {
-  const captchaInfo = await detectCaptcha(page);
+  const captchaInfo = opts.info || await detectCaptcha(page);
 
   if (!captchaInfo.type) {
     return {

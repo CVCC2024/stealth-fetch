@@ -1,30 +1,32 @@
 #!/usr/bin/env node
 /**
  * stealth-fetch-bridge.mjs — Adapts stealth-fetch output to the format
- * expected by the Avēre enrichment pipeline (research-firecrawl.mjs).
+ * expected by the Avēre enrichment pipeline (research-firecrawl.mjs, enrich-v2).
  *
  * Drop-in replacement for the Firecrawl call path: returns
  * { ok, http, markdown, links, meta, text, title, images }
  * matching what readPage() expects.
  *
  * Usage:
- *   import { stealthRead, stealthReadBatch } from './stealth-fetch-bridge.mjs';
+ *   import { stealthRead, stealthReadBatch, createStealthReader } from './stealth-fetch-bridge.mjs';
+ *
+ *   // Many pages on one browser (the pipelines use this)
+ *   const reader = createStealthReader({ timezone: 'America/Chicago' });
+ *   const r = await reader.read('https://example.com', { includeHtml: true });
+ *   const pdf = await reader.fetchBinary('https://example.com/menu.pdf', { referer: 'https://example.com/' });
+ *   await reader.close();
  *
  *   // Single page (creates+destroys a browser session)
  *   const result = await stealthRead('https://example.com');
- *   if (result.ok) console.log(result.text, result.links);
- *
- *   // Batch (reuses one session for all pages)
- *   const results = await stealthReadBatch(['url1', 'url2'], { maxPerBatch: 50 });
  *
  * Escalation chain:
  *   1. Patchright headless (default)
  *   2. Patchright headless + HTTP/1.1 fallback (if HTTP/2 error)
  *   3. Patchright headed via Ego Lite (if headless is blocked/captcha unsolved)
- *      → Only when opts.allowHeaded is true
+ *      → Only when opts.allowHeaded is true (owner D5: never in batch runs by default)
  */
 
-import { createSession, stealthFetch } from './stealth-fetch.mjs';
+import { createSession, stealthFetch, stealthFetchBinary, launchOptions, pickProfile } from './stealth-fetch.mjs';
 import { chromium } from 'patchright';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -32,196 +34,224 @@ import path from 'node:path';
 import { preflightContext } from './obstacle-resolver.mjs';
 
 const EGO_LITE_PATH = '/Applications/Ego Lite.app/Contents/MacOS/Chromium';
+// the browser closed under us: reopen once
+const DEAD_RE = /has been closed|Target closed|browser has disconnected|Target page, context or browser has been closed/i;
 
 /**
  * Convert stealth-fetch result to pipeline-compatible format.
+ * ok is false for an error, a refusing status (400+), an unsolved challenge (via ...blocked) or a firewall page
+ * (wall), whatever the length of the text: a block page over 80 characters used to come back ok, so headed
+ * escalation never ran and callers had to re-check (Neon plan 1.6).
  */
 function toPipelineFormat(result) {
-  if (!result || result.error) {
-    return {
-      ok: false,
-      http: result?.status || 0,
-      error: result?.error || 'stealth-fetch failed',
-      text: '',
-      title: '',
-      markdown: '',
-      links: (result?.links || []).map(l => ({ url: l.href, text: l.text })),
-      images: [],
-      meta: { statusCode: result?.status || null, via: result?.via || 'stealth-error' },
-    };
-  }
-
+  const r = result || {};
+  const blocked = !!r.error || (r.status || 0) >= 400 || /blocked/i.test(r.via || '') || !!r.wall;
+  const text = r.text || '';
+  const finalUrl = r.finalUrl || r.url || null;
   return {
-    ok: (result.text?.length || 0) > 80,
-    http: result.status || 200,
-    error: null,
-    text: result.text || '',
-    title: result.title || '',
-    markdown: result.text || '', // stealth-fetch returns plaintext; pipeline uses mdText() on markdown
-    links: (result.links || []).map(l => ({ url: l.href, text: l.text })),
-    images: [],
-    finalUrl: result.finalUrl || result.url || null,
-    ...(result.html ? { html: result.html } : {}),
+    ok: !blocked && text.length > 80,
+    http: r.status || (blocked ? 0 : 200),
+    error: r.error || null,
+    text,
+    title: r.title || '',
+    markdown: text, // stealth-fetch returns plaintext; pipeline uses mdText() on markdown
+    links: (r.links || []).map((l) => ({ url: l.href, text: l.text })),
+    images: (r.images || []).map((i) => i.src),
+    finalUrl,
+    ...(r.html ? { html: r.html } : {}),
     meta: {
-      statusCode: result.status,
-      via: result.via,
-      finalUrl: result.finalUrl || result.url || null,
-      fullLength: result.fullLength ?? (result.text?.length || 0),
-      truncated: !!result.truncated,
-      linksTotal: result.linksTotal ?? (result.links?.length || 0),
-      linksTruncated: !!result.linksTruncated,
-      shadowChars: result.shadowChars || 0,
-      captcha: result.captcha,
-      obstacles: result.obstacles,
+      statusCode: r.status ?? null,
+      initialStatus: r.initialStatus ?? null,
+      via: r.via || 'stealth-error',
+      finalUrl,
+      fullLength: r.fullLength ?? text.length,
+      truncated: !!r.truncated,
+      linksTotal: r.linksTotal ?? (r.links?.length || 0),
+      linksTruncated: !!r.linksTruncated,
+      shadowChars: r.shadowChars || 0,
+      imageDetails: r.images || [],
+      wall: r.wall || null,
+      blockClass: r.blockClass || (r.error ? 'stealth_error' : null),
+      captcha: r.captcha || null,
+      obstacles: r.obstacles || null,
       creditsUsed: 0,
     },
   };
 }
+
+const fetchOpts = (o) => ({
+  timeout: o.timeout || 30000,
+  waitAfterLoad: o.waitAfterLoad || 5000,
+  captchaApiKey: o.captchaApiKey || null,
+  maxChars: o.maxChars, maxLinks: o.maxLinks, maxImages: o.maxImages, includeHtml: !!o.includeHtml, blockResources: o.blockResources, settleMs: o.settleMs,
+});
 
 /**
  * Read a single URL through the stealth-fetch pipeline.
  * Returns pipeline-compatible { ok, http, text, title, links, meta }.
  */
 export async function stealthRead(url, opts = {}) {
-  const { context, cleanup } = await createSession({
-    visible: false,
-    ...opts,
-  });
-
+  const { context, cleanup } = await createSession({ ...opts, visible: false });
+  let formatted;
   try {
-    const result = await stealthFetch(context, url, {
-      timeout: opts.timeout || 30000,
-      waitAfterLoad: opts.waitAfterLoad || 5000,
-      captchaApiKey: opts.captchaApiKey || null,
-      maxChars: opts.maxChars, maxLinks: opts.maxLinks, includeHtml: !!opts.includeHtml, blockResources: opts.blockResources, settleMs: opts.settleMs,
-    });
-
-    const formatted = toPipelineFormat(result);
-
-    // Escalation: if headless failed and headed is allowed, try Ego Lite
-    if (!formatted.ok && opts.allowHeaded) {
-      console.error(`[stealth-bridge] Headless failed for ${url}, trying headed via Ego Lite...`);
-      await cleanup();
-      return await stealthReadHeaded(url, opts);
-    }
-
-    return formatted;
+    formatted = toPipelineFormat(await stealthFetch(context, url, fetchOpts(opts)));
   } finally {
     await cleanup();
   }
+  // Escalation: if headless failed and headed is allowed, try Ego Lite (its own browser, after this one closed)
+  if (!formatted.ok && opts.allowHeaded === true) {
+    console.error(`[stealth-bridge] Headless failed for ${url}, trying headed via Ego Lite...`);
+    const headed = await stealthReadHeaded(url, opts);
+    if (headed.ok) return headed;
+  }
+  return formatted;
 }
 
 /**
- * Read a URL in headed mode via Ego Lite.
- * This is the escalation path when headless fails.
+ * Read a URL in headed mode via Ego Lite (STEALTH_HEADED_BROWSER or opts.headedBrowserPath overrides the path;
+ * Patchright's bundled Chromium when neither exists). The escalation path when headless fails, opt-in only.
+ * Launch options, profile, time zone and location rules are the shared ones (launchOptions, preflightContext).
  */
 async function stealthReadHeaded(url, opts = {}) {
   const profileDir = await mkdtemp(path.join(tmpdir(), 'avere-headed-'));
-
-  // Check if Ego Lite is available
-  let execPath = EGO_LITE_PATH;
+  let execPath = opts.headedBrowserPath || process.env.STEALTH_HEADED_BROWSER || EGO_LITE_PATH;
   try {
     const { statSync } = await import('node:fs');
     statSync(execPath);
   } catch {
-    console.error('[stealth-bridge] Ego Lite not found, falling back to system Chrome');
-    execPath = undefined; // let Patchright use its bundled Chromium in headed mode
+    console.error('[stealth-bridge] headed browser not found, falling back to bundled Chromium');
+    execPath = undefined;
   }
-
-  const launchOpts = {
-    headless: false,
-    viewport: { width: 1440, height: 900 },
-    args: [
-      '--disable-blink-features=AutomationControlled',
-      '--no-first-run',
-      '--no-default-browser-check',
-      '--disable-sync',
-      '--disable-translate',
-    ],
-    ignoreDefaultArgs: ['--enable-automation'],
-  };
-
-  if (execPath) {
-    launchOpts.executablePath = execPath;
-  }
-
-  const context = await chromium.launchPersistentContext(profileDir, launchOpts);
-  await preflightContext(context);
-
+  let context = null;
   try {
-    const result = await stealthFetch(context, url, {
-      timeout: opts.timeout || 45000,
-      waitAfterLoad: opts.waitAfterLoad || 7000,
-      captchaApiKey: opts.captchaApiKey || null,
-      maxChars: opts.maxChars, maxLinks: opts.maxLinks, includeHtml: !!opts.includeHtml, blockResources: opts.blockResources, settleMs: opts.settleMs,
-    });
-
+    context = await chromium.launchPersistentContext(profileDir, launchOptions({ ...opts, visible: true, executablePath: execPath, viewport: { width: 1440, height: 900 } }, pickProfile()));
+    await preflightContext(context, opts);
+    const result = await stealthFetch(context, url, { ...fetchOpts(opts), timeout: opts.timeout || 45000, waitAfterLoad: opts.waitAfterLoad || 7000 });
     const formatted = toPipelineFormat(result);
     formatted.meta.via = (formatted.meta.via || 'stealth') + '+headed';
     return formatted;
   } catch (err) {
-    return {
-      ok: false,
-      http: 0,
-      error: `headed fetch failed: ${err.message}`,
-      text: '',
-      title: '',
-      markdown: '',
-      links: [],
-      images: [],
-      meta: { via: 'stealth+headed-error' },
-    };
+    return { ok: false, http: 0, error: `headed fetch failed: ${err.message}`, text: '', title: '', markdown: '', links: [], images: [], meta: { via: 'stealth+headed-error', blockClass: 'stealth_error' } };
   } finally {
-    try { await context.close(); } catch {}
+    try { await context?.close(); } catch {}
     try { await rm(profileDir, { recursive: true, force: true }); } catch {}
   }
 }
 
 const hostKey = (u) => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return String(u); } };
-async function hostPause(lastByHost, url, minDelay, maxDelay) {
-  const last = lastByHost.get(hostKey(url));
-  if (last) {
-    const gap = minDelay + Math.random() * (maxDelay - minDelay) - (Date.now() - last);
-    if (gap > 0) await new Promise(r => setTimeout(r, gap));
-  }
-  lastByHost.set(hostKey(url), Date.now());
-}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
- * One browser for many reads: { read(url, opts) → pipeline result, close() }. stealthRead() launches and
- * deletes a whole Chromium per URL; a run that reads dozens of pages should open one with this and close it
- * at the end. Same pipeline format as stealthRead; the pause between two reads of the same site is 2-8 s
- * (minDelayMs / maxDelayMs), none between different sites. A browser that died is reopened once.
+ * One browser for many reads: { read(url, opts), fetchBinary(url, opts), close(), stats() }.
+ * - One browser, ever: concurrent first calls share one launch (a check-then-set race launched one Chromium per
+ *   caller, and only the last was ever closed).
+ * - At most maxConcurrency tabs at once (default 2), whatever the caller's own concurrency.
+ * - Per-site pacing: each read of a site reserves its slot before waiting (2-8 s apart, minDelayMs / maxDelayMs);
+ *   different sites need none.
+ * - The browser is closed and reopened every maxPagesPerSession pages (default 40) once no tab is open, so memory
+ *   cannot creep up over a long run (Neon D4: full Chromium is ~1.1 GB).
+ * - A browser that died is reopened once, by the first caller to see it.
+ * - allowHeaded (default false) escalates a failed read to a visible browser.
+ * Session options (timezone, geolocation, channel, proxy) go in base.
  */
 export function createStealthReader(base = {}) {
-  const minDelay = base.minDelayMs || 2000;
-  const maxDelay = base.maxDelayMs || 8000;
-  const lastByHost = new Map();
-  let session = null;
-  const fetchOpts = (o) => ({
-    timeout: o.timeout || 30000,
-    waitAfterLoad: o.waitAfterLoad || 5000,
-    captchaApiKey: o.captchaApiKey || null,
-    maxChars: o.maxChars, maxLinks: o.maxLinks, includeHtml: !!o.includeHtml, blockResources: o.blockResources, settleMs: o.settleMs,
-  });
+  const minDelay = base.minDelayMs ?? 2000;
+  const maxDelay = base.maxDelayMs ?? 8000;
+  const maxConcurrency = Math.max(1, base.maxConcurrency ?? 2);
+  const maxPagesPerSession = Math.max(1, base.maxPagesPerSession ?? 40);
+  const nextAt = new Map();
+  let session = null, sessionPromise = null, active = 0, pages = 0, launches = 0, peakActive = 0, recycling = null, closed = false;
+  const waiters = [];
+  const wake = () => { for (const w of waiters.splice(0)) w(); };
+
+  function reserve(url) {
+    const k = hostKey(url), now = Date.now(), at = Math.max(now, nextAt.get(k) ?? 0);
+    nextAt.set(k, at + minDelay + Math.random() * Math.max(0, maxDelay - minDelay));
+    return at - now;
+  }
+  async function acquire() {
+    while (active >= maxConcurrency || recycling || (session && pages >= maxPagesPerSession)) {
+      if (session && pages >= maxPagesPerSession && active === 0 && !recycling) recycle();
+      await new Promise((r) => waiters.push(r));
+    }
+    active++;
+    peakActive = Math.max(peakActive, active);
+  }
+  function recycle() {
+    const s = session;
+    session = null; sessionPromise = null; pages = 0;
+    recycling = (async () => { try { await s?.cleanup(); } catch {} })().finally(() => { recycling = null; wake(); });
+  }
+  function release() {
+    active--;
+    if (session && pages >= maxPagesPerSession && active === 0 && !recycling) recycle();
+    wake();
+  }
+  async function ensureSession() {
+    if (session) return session;
+    if (!sessionPromise) {
+      launches++;
+      sessionPromise = createSession({ visible: false, ...base })
+        .then((s) => { session = s; pages = 0; return s; })
+        .catch((e) => { sessionPromise = null; throw e; });
+    }
+    return sessionPromise;
+  }
+
   async function read(url, opts = {}) {
+    if (closed) throw new Error('stealth reader is closed');
     const o = { ...base, ...opts };
-    await hostPause(lastByHost, url, minDelay, maxDelay);
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (!session) session = await createSession({ visible: false, ...base });
-      const result = await stealthFetch(session.context, url, fetchOpts(o));
-      if (result?.error && /has been closed|Target closed|browser has disconnected/i.test(result.error) && attempt === 0) {
-        try { await session.cleanup(); } catch {}
-        session = null;
-        continue;
+    const wait = reserve(url);
+    if (wait > 0) await sleep(wait);
+    await acquire();
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const used = await ensureSession();
+        const result = await stealthFetch(used.context, url, fetchOpts(o));
+        if (result?.error && DEAD_RE.test(result.error) && attempt === 0) {
+          if (session === used) { session = null; sessionPromise = null; try { await used.cleanup(); } catch {} }
+          continue;
+        }
+        pages++;
+        let formatted = toPipelineFormat(result);
+        if (!formatted.ok && o.allowHeaded === true) {
+          const headed = await stealthReadHeaded(url, o);
+          if (headed.ok) formatted = headed;
+        }
+        return formatted;
       }
-      return toPipelineFormat(result);
+    } finally {
+      release();
     }
   }
-  async function close() {
-    if (session) { try { await session.cleanup(); } catch {} session = null; }
+
+  /** A PDF or menu image with the browser's session (stealthFetchBinary); same pacing and tab limit as read. */
+  async function fetchBinary(url, opts = {}) {
+    if (closed) throw new Error('stealth reader is closed');
+    const wait = reserve(url);
+    if (wait > 0) await sleep(wait);
+    await acquire();
+    try {
+      const used = await ensureSession();
+      const r = await stealthFetchBinary(used.context, url, { ...base, ...opts });
+      pages++;
+      return r;
+    } catch (e) {
+      return { ok: false, status: 0, error: String(e.message || e), bytes: null, via: 'stealth-binary' };
+    } finally {
+      release();
+    }
   }
-  return { read, close };
+
+  async function close() {
+    closed = true;
+    if (recycling) await recycling;
+    const s = session || (sessionPromise ? await sessionPromise.catch(() => null) : null);
+    session = null; sessionPromise = null;
+    if (s) { try { await s.cleanup(); } catch {} }
+  }
+
+  return { read, fetchBinary, close, stats: () => ({ launches, active, peakActive, pages }) };
 }
 
 /**
@@ -231,52 +261,26 @@ export function createStealthReader(base = {}) {
  */
 export async function stealthReadBatch(urls, opts = {}) {
   const maxPerBatch = opts.maxPerBatch || 50;
-  const minDelay = opts.minDelayMs || 2000;
-  const maxDelay = opts.maxDelayMs || 8000;
-
-  const { context, cleanup } = await createSession({ visible: false });
+  const reader = createStealthReader({ ...opts, allowHeaded: false });
   const results = new Map();
-
-  // the pause is per site (2-8 s before the same site again); different restaurants need none
-  const lastByHost = new Map();
   try {
     for (const url of urls.slice(0, maxPerBatch)) {
-      await hostPause(lastByHost, url, minDelay, maxDelay);
-      const result = await stealthFetch(context, url, {
-        timeout: opts.timeout || 30000,
-        waitAfterLoad: opts.waitAfterLoad || 5000,
-        captchaApiKey: opts.captchaApiKey || null,
-      maxChars: opts.maxChars, maxLinks: opts.maxLinks, includeHtml: !!opts.includeHtml, blockResources: opts.blockResources, settleMs: opts.settleMs,
-      });
-
-      const formatted = toPipelineFormat(result);
+      const formatted = await reader.read(url, { ...opts, allowHeaded: false });
       results.set(url, formatted);
-
       console.error(`[stealth-bridge] ${formatted.ok ? 'OK' : 'FAIL'} ${url} (${formatted.text.length} chars, via:${formatted.meta.via})`);
-
-    }
-
-    // Escalation: retry failures in headed mode if allowed
-    if (opts.allowHeaded) {
-      const failed = [...results.entries()].filter(([, r]) => !r.ok);
-      if (failed.length > 0) {
-        console.error(`[stealth-bridge] ${failed.length} pages failed headless, retrying headed...`);
-        for (const [url] of failed) {
-          const headed = await stealthReadHeaded(url, opts);
-          if (headed.ok) {
-            results.set(url, headed);
-            console.error(`[stealth-bridge] Headed recovered ${url} (${headed.text.length} chars)`);
-          }
-          if (failed.indexOf([url]) < failed.length - 1) {
-            await new Promise(r => setTimeout(r, minDelay + Math.random() * (maxDelay - minDelay)));
-          }
-        }
-      }
     }
   } finally {
-    await cleanup();
+    await reader.close();
   }
-
+  // Escalation: retry failures in headed mode if allowed, one at a time, after the headless browser closed
+  if (opts.allowHeaded === true) {
+    const failed = [...results.entries()].filter(([, r]) => !r.ok).map(([u]) => u);
+    if (failed.length) console.error(`[stealth-bridge] ${failed.length} pages failed headless, retrying headed...`);
+    for (let i = 0; i < failed.length; i++) {
+      const headed = await stealthReadHeaded(failed[i], opts);
+      if (headed.ok) { results.set(failed[i], headed); console.error(`[stealth-bridge] Headed recovered ${failed[i]} (${headed.text.length} chars)`); }
+    }
+  }
   return results;
 }
 

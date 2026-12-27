@@ -7,8 +7,10 @@
  *
  * Security mitigations baked in:
  * - Disposable Chrome profile per session (auto-deleted)
- * - Pinned Patchright version (1.64.3), driving its bundled Chromium by default; opts.channel
- *   (or STEALTH_FETCH_CHANNEL=chrome) uses the system Chrome instead
+ * - Pinned Patchright version (1.64.3), driving its bundled full Chromium (Chrome for Testing, new
+ *   headless) by default; STEALTH_FETCH_CHANNEL=headless-shell uses the lighter headless shell,
+ *   =chrome the system Chrome (see launchOptions)
+ * - No location shared with sites unless the caller passes opts.geolocation; opts.timezone sets the zone
  * - Images, fonts and media are not downloaded (opts.blockResources: false turns it off); their URLs stay
  *   in the page, so menu images can still be found
  * - Randomized timing jitter between fetches
@@ -23,7 +25,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { detectCaptcha, handleCaptcha } from './captcha-solver.mjs';
+import { detectCaptcha, handleCaptcha, detectWall } from './captcha-solver.mjs';
 import { resolveObstacles, preflightContext, checkRateLimit } from './obstacle-resolver.mjs';
 
 // --- Profile bank: realistic Chrome device fingerprints ---
@@ -33,7 +35,7 @@ const PROFILES = [
   { viewport: { width: 1536, height: 864 }, ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36', locale: 'en-US', timezone: 'America/New_York' },
   { viewport: { width: 1366, height: 768 }, ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36', locale: 'en-US', timezone: 'America/Los_Angeles' },
   { viewport: { width: 2560, height: 1440 }, ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36', locale: 'en-US', timezone: 'America/Denver' },
-  { viewport: { width: 1680, height: 1050 }, ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36', locale: 'en-US', timezone: 'America/Chicago' },
+  { viewport: { width: 1680, height: 1050 }, ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36', locale: 'en-US', timezone: 'America/Chicago' },
   { viewport: { width: 1920, height: 1200 }, ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36', locale: 'en-US', timezone: 'America/New_York' },
   { viewport: { width: 1280, height: 800 }, ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36', locale: 'en-US', timezone: 'America/Chicago' },
 ];
@@ -112,8 +114,15 @@ const LAUNCH_ARGS = [
 // Playwright defaults a real browser never has (Scrapling's HARMFUL_ARGS).
 const IGNORE_DEFAULT_ARGS = ['--enable-automation', '--disable-popup-blocking', '--disable-component-update', '--disable-default-apps', '--disable-extensions'];
 
+// Which browser (Neon D4, Phase 0 probe 27 Dec): the bundled full Chromium ("Chrome for Testing", new headless) by
+// default. The headless shell is a third of the memory (348 vs 1,125 MB) but its client hints name
+// "HeadlessChrome", which Patchright's options cannot change. STEALTH_FETCH_CHANNEL=headless-shell (or
+// opts.channel: 'headless-shell' / null) goes back to it; 'chrome' drives the system Chrome; opts.executablePath
+// (Ego Lite) a browser of its own. The profile's user agent (bundled Chromium's real version) is set for the
+// bundled browsers only: a system Chrome or Ego Lite keeps its own.
 function launchOptions(opts, profile, extraArgs = []) {
-  const channel = opts.channel || process.env.STEALTH_FETCH_CHANNEL || undefined;
+  const raw = opts.channel !== undefined ? opts.channel : (process.env.STEALTH_FETCH_CHANNEL || 'chromium');
+  const channel = !raw || raw === 'headless-shell' || raw === 'none' ? undefined : raw;
   const o = {
     headless: opts.visible ? false : true,
     viewport: opts.viewport || profile.viewport,
@@ -122,16 +131,20 @@ function launchOptions(opts, profile, extraArgs = []) {
     args: [...LAUNCH_ARGS, ...extraArgs],
     ignoreDefaultArgs: IGNORE_DEFAULT_ARGS,
   };
-  // system Chrome brings its own version: the bundled Chromium's number would be wrong for it, so its own UA stands
+  const bundled = !opts.executablePath && (!channel || channel === 'chromium' || channel === 'chrome-for-testing');
   if (opts.userAgent) o.userAgent = opts.userAgent;
-  else if (!channel) o.userAgent = profile.ua;
-  if (channel) o.channel = channel;
+  else if (bundled) o.userAgent = profile.ua;
+  if (opts.executablePath) o.executablePath = opts.executablePath;
+  else if (channel) o.channel = channel;
+  if (opts.proxy) o.proxy = opts.proxy;
   return o;
 }
+export { launchOptions, pickProfile };
 
 // What a text read never needs. A Cloudflare / captcha frame is never touched, so a challenge renders as before.
 const BLOCKED_TYPES = new Set(['image', 'font', 'media']);
-const CHALLENGE_HOST_RE = /challenges\.cloudflare\.com|hcaptcha\.com|recaptcha|gstatic\.com\/recaptcha|captcha/i;
+// (Neon plan 1.5: the other firewalls' challenge assets too, so blocking images cannot break their check)
+const CHALLENGE_HOST_RE = /challenges\.cloudflare\.com|hcaptcha\.com|recaptcha|gstatic\.com\/recaptcha|captcha|perimeterx|px-cdn|px-cloud|datadome|captcha-delivery|awswaf|incapsula|imperva|akstat/i;
 async function blockHeavy(page, opts) {
   if (opts.blockResources === false) return;
   try {
@@ -172,8 +185,8 @@ export async function createSession(opts = {}) {
 
   const context = await chromium.launchPersistentContext(profileDir, launchOptions(opts, profile));
 
-  // Pre-flight: grant geo permissions, install dialog handler, etc.
-  await preflightContext(context);
+  // Pre-flight: no location shared unless opts.geolocation is given (Neon D1), dialog handler
+  await preflightContext(context, opts);
 
   const cleanup = async () => {
     try { await context.close(); } catch {}
@@ -242,6 +255,22 @@ async function extractPage(page, url, opts = {}) {
   const linksTotal = rawLinks.length;
   const linksTruncated = maxLinks > 0 && linksTotal > maxLinks;
   const links = linksTruncated ? rawLinks.slice(0, maxLinks) : rawLinks;
+  // Menu images: the page's own <img> tags (lazy data-src too), not logos or icons; their URLs survive image
+  // blocking. Capped at opts.maxImages (default 40).
+  const images = await page.evaluate((max) => {
+    const out = new Map();
+    const skip = /logo|icon|favicon|sprite|avatar|badge|pixel|spacer|tracking/i;
+    const abs = (x) => { try { return x ? new URL(x, location.href).href : ''; } catch { return ''; } };
+    for (const img of document.querySelectorAll('img')) {
+      const src = [img.currentSrc, img.getAttribute('src'), img.getAttribute('data-src'), img.getAttribute('data-image'), img.getAttribute('data-lazy-src')]
+        .map(abs).find((x) => /^https?:/i.test(x)) || '';
+      if (!src || /\.svg(\?|$)/i.test(src) || skip.test(src) || skip.test(String(img.className || ''))) continue;
+      const key = src.replace(/#.*$/, '');
+      if (!out.has(key)) out.set(key, { src: key, alt: String(img.alt || '').trim().slice(0, 160) });
+      if (out.size >= max) break;
+    }
+    return [...out.values()];
+  }, opts.maxImages ?? 40).catch(() => []);
   let finalUrl = url;
   try { finalUrl = page.url() || url; } catch {}
   // The rendered HTML, on request (opts.includeHtml): links and menu <img> tags that only exist after the
@@ -254,220 +283,242 @@ async function extractPage(page, url, opts = {}) {
       if (maxHtml > 0 && html.length > maxHtml) { html = html.slice(0, maxHtml); htmlTruncated = true; }
     } catch {}
   }
-  return { title, text, fullLength, truncated, links, linksTotal, linksTruncated, finalUrl, shadowChars, html, htmlTruncated };
+  return { title, text, fullLength, truncated, links, linksTotal, linksTruncated, finalUrl, shadowChars, html, htmlTruncated, images };
 }
 
+// One HTTP/1.1 fallback browser at a time (Neon D4): each one is a second full Chromium next to the main one.
+let http1Queue = Promise.resolve();
+
 /**
- * Fallback fetch for servers with broken HTTP/2.
- * Spins up a temporary context with --disable-http2 and fetches one URL.
+ * Fallback fetch for servers with broken HTTP/2: a temporary browser with --disable-http2, the same lifecycle
+ * as stealthFetch (runFetchLifecycle), so the two paths cannot drift (they had: no post-solve wait, no second
+ * check, no solver tag on this one).
  */
 async function stealthFetchHttp1Fallback(url, opts = {}) {
+  const run = http1Queue.then(() => http1Once(url, opts));
+  http1Queue = run.catch(() => {});
+  return run;
+}
+
+async function http1Once(url, opts) {
   const profileDir = await mkdtemp(path.join(tmpdir(), 'avere-h1-'));
   const profile = pickProfile();
-  const timeout = opts.timeout || 30000;
-  const waitAfterLoad = opts.waitAfterLoad || 5000;
-
-  const context = await chromium.launchPersistentContext(profileDir, launchOptions(opts, profile, ['--disable-http2']));
-
-  await preflightContext(context);
-  const page = await context.newPage();
-  await blockHeavy(page, opts);
-
+  let context = null, page = null;
   try {
-    let response = await gotoSettled(page, url, opts, timeout);
-
-    const captchaInfo = await detectCaptcha(page);
-    let captchaResult = { detected: false, type: null, solved: false, method: 'none', cost: 0 };
-    if (captchaInfo.type) {
-      captchaResult = await handleCaptcha(page, {
-        apiKey: opts.captchaApiKey || null,
-        provider: opts.captchaProvider || 'capsolver',
-      });
-    }
-
-    const rateLimitInfo = await checkRateLimit(response);
-    if (rateLimitInfo.detected) {
-      await page.waitForTimeout(rateLimitInfo.waitSeconds * 1000);
-      try { response = await gotoSettled(page, url, opts, timeout); } catch {}
-    }
-
-    const obstacleResult = await resolveObstacles(page);
-    await page.waitForTimeout(waitAfterLoad);
-
-    await page.evaluate(async () => {
-      for (let i = 0; i < 5; i++) { window.scrollBy(0, 800); await new Promise(r => setTimeout(r, 300)); }
-      window.scrollTo(0, 0);
-    });
-    await page.waitForTimeout(1000);
-
-    const pg = await extractPage(page, url, opts);
-
-    let via = 'stealth';
-    if (captchaResult.detected && captchaResult.solved) via = 'stealth+autosolve';
-    // an unsolved captcha is blocked here too (it was tagged as a plain read on this path)
-    else if (captchaResult.detected && !captchaResult.solved) via = 'stealth-blocked';
-    if (obstacleResult.totalResolved > 0) via += `+obstacles(${obstacleResult.totalResolved})`;
-
-    return {
-      url, status: response?.status() || null, ...pg,
-      error: null, via,
-      captcha: captchaResult.detected ? captchaResult : null,
-      obstacles: obstacleResult.totalDetected > 0 ? obstacleResult : null,
-    };
+    context = await chromium.launchPersistentContext(profileDir, launchOptions(opts, profile, ['--disable-http2']));
+    await preflightContext(context, opts);
+    page = await context.newPage();
+    await blockHeavy(page, opts);
+    return await runFetchLifecycle(page, url, opts);
   } catch (err) {
-    return { url, finalUrl: null, status: null, title: null, text: null, fullLength: 0, truncated: false, links: [], linksTotal: 0, linksTruncated: false, shadowChars: 0, html: '', htmlTruncated: false, error: err.message, via: 'stealth-error', captcha: null, obstacles: null };
+    return errorResult(url, err);
   } finally {
-    await page.close();
-    try { await context.close(); } catch {}
+    try { await page?.close(); } catch {}
+    try { await context?.close(); } catch {}
     try { await rm(profileDir, { recursive: true, force: true }); } catch {}
   }
 }
 
-/**
- * Fetch a single URL with the stealth browser.
- * Returns { url, finalUrl, text, fullLength, truncated, links, linksTotal, linksTruncated, title, status, error, via, captcha }.
- * opts.maxChars (default 60,000) and opts.maxLinks (default 1,000) cap text and links: see extractPage.
- *
- * Captcha handling: after initial page load, checks for Cloudflare challenges,
- * Turnstile, reCAPTCHA, and hCaptcha. Attempts free auto-solve first (wait +
- * click), then falls back to API solver if opts.captchaApiKey is set.
- */
-export async function stealthFetch(context, url, opts = {}) {
+function errorResult(url, err) {
+  return { url, finalUrl: null, status: null, initialStatus: null, title: null, text: null, fullLength: 0, truncated: false, links: [], linksTotal: 0, linksTruncated: false,
+    shadowChars: 0, html: '', htmlTruncated: false, images: [], error: String(err?.message || err), via: 'stealth-error', captcha: null, obstacles: null, wall: null, blockClass: 'stealth_error' };
+}
+
+// The main frame's document responses, in order. The status a fetch reports is the LAST one: a Cloudflare
+// challenge is served 403 / 503, and the page it hands over after a solve is a new navigation (200). The first
+// response was kept before, so every solved page came back "403" and both callers threw it away.
+function trackNavigation(page) {
+  const nav = { initialStatus: null, latest: null, count: 0 };
+  page.on('response', (res) => {
+    try {
+      if (res.frame() === page.mainFrame() && res.request().isNavigationRequest()) {
+        if (nav.initialStatus === null) nav.initialStatus = res.status();
+        nav.latest = res;
+        nav.count++;
+      }
+    } catch {}
+  });
+  return nav;
+}
+
+// Solve only a captcha that blocks the page. A widget in a contact or newsletter form, or an invisible
+// reCAPTCHA v3, is part of a readable page: noted (blocking: false), never solved, never "stealth-blocked".
+async function solveIfBlocking(page, opts, nav) {
+  const info = await detectCaptcha(page, { status: nav.latest ? nav.latest.status() : null });
+  if (!info.type) return { detected: false, type: null, blocking: false, solved: false, method: 'none', cost: 0 };
+  if (!info.blocking) return { detected: true, type: info.type, blocking: false, solved: false, method: 'ignored-embedded', cost: 0 };
+  const before = nav.count;
+  const r = await handleCaptcha(page, { apiKey: opts.captchaApiKey || null, provider: opts.captchaProvider || 'capsolver', maxWaitMs: opts.captchaMaxWaitMs || 15000, info });
+  if (r.solved) {
+    // the page a solve hands over may already have loaded while the solver polled; wait only if it has not
+    if (nav.count === before) { try { await page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 10000 }); } catch {} }
+    try { await page.waitForLoadState('networkidle', { timeout: opts.settleMs ?? 5000 }); } catch {}
+  }
+  return { ...r, blocking: true };
+}
+
+const mergeObstacles = (a, b) => ({ obstacles: [...(a?.obstacles || []), ...(b?.obstacles || [])], totalDetected: (a?.totalDetected || 0) + (b?.totalDetected || 0), totalResolved: (a?.totalResolved || 0) + (b?.totalResolved || 0) });
+
+// One label for why a read failed (or 'ok'), for the callers' failure counts.
+function classifyBlock({ status, captcha, wall }) {
+  if (wall) return wall.vendor === 'cloudflare-block' ? 'cf_hard_block' : `non_cf_waf:${wall.vendor}`;
+  if (captcha?.blocking && !captcha.solved) return /hard-block/.test(captcha.method || '') ? 'cf_hard_block' : captcha.type === 'cloudflare-challenge' ? 'cf_timeout' : 'challenge_unsolved';
+  if (status === 404 || status === 410) return 'http_404_gone';
+  if ((status || 0) >= 400) return `http_${status}`;
+  return 'ok';
+}
+
+/** Everything after a tab exists: navigate, solve a blocking challenge, wait, clear popups, read, classify. */
+async function runFetchLifecycle(page, url, opts) {
   const timeout = opts.timeout || 30000;
   const waitAfterLoad = opts.waitAfterLoad || 5000;
+  const nav = trackNavigation(page);
+  const response = await gotoSettled(page, url, opts, timeout);
+  if (!nav.latest && response) { nav.latest = response; nav.initialStatus = response.status(); nav.count = 1; }
 
-  const page = await context.newPage();
+  let captcha = await solveIfBlocking(page, opts, nav);
+  // solving one challenge can reveal another
+  if (captcha.blocking && captcha.solved) {
+    const again = await solveIfBlocking(page, opts, nav);
+    if (again.blocking) captcha = { ...captcha, method: `${captcha.method} → ${again.method}`, cost: (captcha.cost || 0) + (again.cost || 0), solved: again.solved };
+  }
+
+  // A real rate limit (429, or a 503 that is not a challenge): wait as told, reload once, look for a challenge
+  // again. A challenge's own 503 no longer sleeps 30 s and reloads.
+  const rl = await checkRateLimit(nav.latest);
+  if (rl.detected && !captcha.blocking) {
+    console.error(`[stealth-fetch] Rate limited (${rl.status}), waiting ${rl.waitSeconds}s...`);
+    await page.waitForTimeout(rl.waitSeconds * 1000);
+    try { await gotoSettled(page, url, opts, timeout); } catch {}
+    const after = await solveIfBlocking(page, opts, nav);
+    if (after.detected) captcha = after;
+  }
+
+  const first = await resolveObstacles(page);
+  await page.waitForTimeout(waitAfterLoad);
+  await page.evaluate(async () => {
+    for (let i = 0; i < 5; i++) { window.scrollBy(0, 800); await new Promise((r) => setTimeout(r, 300)); }
+    window.scrollTo(0, 0);
+  }).catch(() => {});
+  await page.waitForTimeout(1000);
+  // popups that open after a delay or on scroll (newsletter, promos); waiting rooms were checked the first time
+  const second = await resolveObstacles(page, { skipWaitingRoom: true });
+  const obstacles = mergeObstacles(first, second);
+
+  const pg = await extractPage(page, url, opts);
+  const status = nav.latest ? nav.latest.status() : null;
+  const wall = await detectWall(page, nav.latest, pg);
+
+  let via = 'stealth';
+  if (captcha.blocking) via = captcha.solved ? (captcha.cost > 0 ? 'stealth+solver' : 'stealth+autosolve') : 'stealth-blocked';
+  if (wall) via = 'stealth-blocked';
+  if (obstacles.totalResolved > 0) via += `+obstacles(${obstacles.totalResolved})`;
+
+  return {
+    url, status, initialStatus: nav.initialStatus, ...pg, error: null, via,
+    captcha: captcha.detected ? captcha : null,
+    obstacles: obstacles.totalDetected > 0 ? obstacles : null,
+    wall, blockClass: classifyBlock({ status, captcha, wall }),
+  };
+}
+
+/**
+ * Fetch a single URL with the stealth browser.
+ * Returns { url, finalUrl, status, initialStatus, text, fullLength, truncated, links, linksTotal, linksTruncated,
+ * images, title, html, error, via, captcha, obstacles, wall, blockClass }.
+ * status is the last main-frame response (after a solved challenge, the real page's); initialStatus the first.
+ * wall names a non-solvable firewall page (Cloudflare block, PerimeterX, DataDome, Akamai, Imperva, AWS WAF,
+ * Wordfence, Sucuri, ModSecurity); via is then 'stealth-blocked'. blockClass is one label for the outcome.
+ * opts: timeout, settleMs, waitAfterLoad, maxChars, maxLinks, maxImages, includeHtml, maxHtml, blockResources,
+ * captchaApiKey (paid solvers run only when this is passed).
+ */
+export async function stealthFetch(context, url, opts = {}) {
+  // a dead browser fails here: returned as an error result (the reader then reopens it), never thrown
+  let page;
+  try { page = await context.newPage(); } catch (err) { return errorResult(url, err); }
   await blockHeavy(page, opts);
   try {
-    let response;
-    let http2Fallback = false;
-    try {
-      response = await gotoSettled(page, url, opts, timeout);
-    } catch (navErr) {
-      if (navErr.message?.includes('ERR_HTTP2') || navErr.message?.includes('HTTP2')) {
-        // HTTP/2 protocol error — some servers have buggy HTTP/2 implementations.
-        // Close this page, spawn a fresh context with --disable-http2, fetch there.
-        console.error(`[stealth-fetch] HTTP/2 error on ${url}, retrying with HTTP/1.1...`);
-        await page.close();
-        http2Fallback = true;
-        const result = await stealthFetchHttp1Fallback(url, opts);
-        result.via = result.via ? result.via + '+http1-fallback' : 'stealth+http1-fallback';
-        return result;
-      } else {
-        throw navErr;
-      }
-    }
-
-    // Check for captcha before waiting for content
-    let captchaResult = { detected: false, type: null, solved: false, method: 'none', cost: 0 };
-    const captchaInfo = await detectCaptcha(page);
-    if (captchaInfo.type) {
-      captchaResult = await handleCaptcha(page, {
-        apiKey: opts.captchaApiKey || null,
-        provider: opts.captchaProvider || 'capsolver',
-        maxWaitMs: opts.captchaMaxWaitMs || 15000,
-      });
-
-      if (captchaResult.solved) {
-        // After solving, wait for the page to load actual content
-        try {
-          await page.waitForNavigation({ waitUntil: 'networkidle', timeout: 10000 });
-        } catch {
-          // Some captchas don't trigger navigation, page just updates
-        }
-        await page.waitForTimeout(2000);
-
-        // Re-check: sometimes solving one challenge reveals another
-        const secondCheck = await detectCaptcha(page);
-        if (secondCheck.type) {
-          const secondResult = await handleCaptcha(page, {
-            apiKey: opts.captchaApiKey || null,
-            provider: opts.captchaProvider || 'capsolver',
-          });
-          if (secondResult.solved) {
-            try {
-              await page.waitForNavigation({ waitUntil: 'networkidle', timeout: 10000 });
-            } catch {}
-          }
-          captchaResult.method += ` → ${secondResult.method}`;
-          captchaResult.cost += secondResult.cost;
-          captchaResult.solved = secondResult.solved;
-        }
-      }
-    }
-
-    // Check for rate limiting
-    const rateLimitInfo = await checkRateLimit(response);
-    if (rateLimitInfo.detected) {
-      console.error(`[stealth-fetch] Rate limited (${rateLimitInfo.status}), waiting ${rateLimitInfo.waitSeconds}s...`);
-      await page.waitForTimeout(rateLimitInfo.waitSeconds * 1000);
-      // Retry the navigation once
-      try {
-        response = await gotoSettled(page, url, opts, timeout);
-      } catch {}
-    }
-
-    // Resolve obstacles: cookie banners, age gates, popups, overlays
-    const obstacleResult = await resolveObstacles(page);
-
-    // Wait for dynamic content
-    await page.waitForTimeout(waitAfterLoad);
-
-    // Scroll to load lazy content
-    await page.evaluate(async () => {
-      for (let i = 0; i < 5; i++) {
-        window.scrollBy(0, 800);
-        await new Promise(r => setTimeout(r, 300));
-      }
-      window.scrollTo(0, 0);
-    });
-
-    await page.waitForTimeout(1000);
-
-    const pg = await extractPage(page, url, opts);
-
-    // Determine the fetch method tag for the pipeline log
-    let via = 'stealth';
-    if (captchaResult.detected && captchaResult.solved) {
-      via = captchaResult.cost > 0 ? 'stealth+solver' : 'stealth+autosolve';
-    } else if (captchaResult.detected && !captchaResult.solved) {
-      via = 'stealth-blocked';
-    }
-    if (obstacleResult.totalResolved > 0) {
-      via += `+obstacles(${obstacleResult.totalResolved})`;
-    }
-
-    return {
-      url,
-      status: response?.status() || null,
-      ...pg,
-      error: null,
-      via,
-      captcha: captchaResult.detected ? captchaResult : null,
-      obstacles: obstacleResult.totalDetected > 0 ? obstacleResult : null,
-    };
+    return await runFetchLifecycle(page, url, opts);
   } catch (err) {
-    return {
-      url,
-      finalUrl: null,
-      status: null,
-      title: null,
-      text: null,
-      fullLength: 0,
-      truncated: false,
-      links: [],
-      linksTotal: 0,
-      linksTruncated: false,
-      shadowChars: 0,
-      html: '',
-      htmlTruncated: false,
-      error: err.message,
-      via: 'stealth-error',
-      captcha: null,
-    };
+    const m = String(err?.message || '');
+    if (m.includes('ERR_HTTP2') || m.includes('HTTP2')) {
+      // some servers have broken HTTP/2: a temporary browser with --disable-http2 (one at a time)
+      console.error(`[stealth-fetch] HTTP/2 error on ${url}, retrying with HTTP/1.1...`);
+      try { await page.close(); } catch {}
+      const result = await stealthFetchHttp1Fallback(url, opts);
+      result.via = result.via ? result.via + '+http1-fallback' : 'stealth+http1-fallback';
+      return result;
+    }
+    return errorResult(url, err);
   } finally {
-    await page.close();
+    try { await page.close(); } catch {}
   }
+}
+
+// A PDF or an image, by its first bytes (or an image content type)
+function binaryKind(buf, type) {
+  if (!buf || !buf.length) return null;
+  if (buf.subarray(0, 4).toString('latin1') === '%PDF') return 'pdf';
+  const b = buf;
+  if ((b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) || (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) ||
+      (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46) || (b.subarray(0, 4).toString('latin1') === 'RIFF' && b.subarray(8, 12).toString('latin1') === 'WEBP')) return 'image';
+  if (/^image\//i.test(type || '') && !/svg/i.test(type)) return 'image';
+  return null;
+}
+
+/**
+ * A PDF or menu image behind a wall, with the browser's session (Neon plan 1.8). A tab is never sent to a .pdf
+ * (that gives a download error or an empty viewer). Order: (1) context.request with the session's cookies
+ * (a cf_clearance from an earlier page of the same site); (2) open the referer (or the site's home page) in a tab,
+ * solving its challenge, and fetch the file from inside that page, so the browser's own connection, cookies and
+ * Referer are used; (3) context.request again with the cookies the tab earned. Returns
+ * { ok, status, contentType, kind ('pdf'|'image'), bytes (Buffer), finalUrl, via, error }. maxBytes: 15 MB.
+ */
+export async function stealthFetchBinary(context, url, opts = {}) {
+  const { referer = null, timeout = 30000, maxBytes = 15 * 1024 * 1024, warmOrigin = true } = opts;
+  const viaRequest = async () => {
+    try {
+      const res = await context.request.get(url, { headers: referer ? { Referer: referer } : undefined, timeout, maxRedirects: 10 });
+      const type = res.headers()['content-type'] || '';
+      if (Number(res.headers()['content-length'] || 0) > maxBytes) { await res.dispose(); return { ok: false, status: res.status(), contentType: type, error: 'over maxBytes' }; }
+      const buf = await res.body();
+      const finalUrl = res.url();
+      await res.dispose();
+      if (buf.length > maxBytes) return { ok: false, status: res.status(), contentType: type, error: 'over maxBytes' };
+      const kind = binaryKind(buf, type);
+      if (res.status() < 400 && kind) return { ok: true, status: res.status(), contentType: type, kind, bytes: buf, finalUrl };
+      return { ok: false, status: res.status(), contentType: type, error: kind ? `http ${res.status()}` : 'not a PDF or image' };
+    } catch (e) { return { ok: false, status: 0, error: String(e.message || e).slice(0, 200) }; }
+  };
+  let r = await viaRequest();
+  if (r.ok) return { ...r, via: 'stealth-binary' };
+  if (!warmOrigin) return { ...r, bytes: null, via: 'stealth-binary' };
+
+  let warmUrl;
+  try { warmUrl = referer || `${new URL(url).origin}/`; } catch { return { ...r, bytes: null, via: 'stealth-binary' }; }
+  const page = await context.newPage();
+  try {
+    await blockHeavy(page, opts);
+    await runFetchLifecycle(page, warmUrl, { ...opts, waitAfterLoad: 1000, maxChars: 1000, maxLinks: 1, includeHtml: false });
+    const inPage = await page.evaluate(async ({ u, max }) => {
+      try {
+        const res = await fetch(u, { credentials: 'include' });
+        const type = res.headers.get('content-type') || '';
+        const buf = new Uint8Array(await res.arrayBuffer());
+        if (buf.length > max) return { status: res.status, type, tooBig: true };
+        let s = '';
+        for (let i = 0; i < buf.length; i += 0x8000) s += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+        return { status: res.status, type, b64: btoa(s), url: res.url };
+      } catch (e) { return { error: String(e && e.message || e) }; }
+    }, { u: url, max: maxBytes });
+    if (inPage?.b64) {
+      const bytes = Buffer.from(inPage.b64, 'base64');
+      const kind = binaryKind(bytes, inPage.type);
+      if (inPage.status < 400 && kind) return { ok: true, status: inPage.status, contentType: inPage.type, kind, bytes, finalUrl: inPage.url || url, via: 'stealth-binary+warmed' };
+    }
+  } catch {} finally { try { await page.close(); } catch {} }
+  r = await viaRequest();
+  return r.ok ? { ...r, via: 'stealth-binary+warmed' } : { ...r, bytes: null, via: 'stealth-binary+warmed' };
 }
 
 /**

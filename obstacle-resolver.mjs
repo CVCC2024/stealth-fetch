@@ -305,19 +305,13 @@ async function checkRateLimit(response) {
 async function resolveWaitingRoom(page) {
   const result = { type: 'waiting-room', detected: false, resolved: false, waitedMs: 0 };
 
+  // Neon plan 1.5: "your estimated wait" matched a restaurant's waitlist widget and stalled 60 s. A waiting room
+  // is Queue-it's own markup or link, or a short page (under 2,500 characters) that says it is a queue.
   const detected = await page.evaluate(() => {
     const body = document.body?.innerText || '';
     const title = document.title || '';
-
-    // Cloudflare Waiting Room
-    if (/waiting\s*room/i.test(title) || /you\s*are\s*(now\s*)?in\s*(a\s*)?queue/i.test(body)) return 'cloudflare';
-
-    // Queue-it
-    if (document.querySelector('[class*="queue-it"], [id*="queue-it"]') || /your\s*estimated\s*wait/i.test(body)) return 'queue-it';
-
-    // Generic queue/waiting page
-    if (/please\s*wait/i.test(title) && /queue|position|line/i.test(body)) return 'generic';
-
+    if (document.querySelector('[class*="queue-it"], [id*="queue-it"], a[href*="queue-it.net"]')) return 'queue-it';
+    if (body.length < 2500 && (/waiting\s*room/i.test(title) || /you\s*are\s*(now\s*)?in\s*(a\s*)?(virtual\s*)?(queue|line)|position\s*in\s*(the\s*)?queue|queue-it/i.test(body))) return 'queue';
     return null;
   });
 
@@ -351,15 +345,20 @@ async function resolveWaitingRoom(page) {
 
 // ─── Location / Geolocation Permission Blocker ──────────────────────
 
-async function blockGeolocationPrompt(context) {
-  // Grant geolocation permission with a Dallas, TX coordinate
-  // so the page doesn't show a blocking prompt
+// Neon plan 1.4 / owner D1 (27 Dec): no location is shared unless the caller passes one. A Dallas coordinate was
+// granted to every site, so a chain that picks the nearest branch showed Houston, DC and Florida runs the Dallas
+// branch's page. A page that asks now gets "denied" (no prompt, no hang).
+async function blockGeolocationPrompt(context, opts = {}) {
   try {
-    await context.grantPermissions(['geolocation'], { origin: undefined });
-    await context.setGeolocation({ latitude: 32.7767, longitude: -96.7970 });
-    return { type: 'geolocation', preempted: true };
+    if (opts.geolocation) {
+      await context.grantPermissions(['geolocation']);
+      await context.setGeolocation(opts.geolocation);
+      return { type: 'geolocation', preempted: true, mode: 'given' };
+    }
+    await context.clearPermissions();
+    return { type: 'geolocation', preempted: false, mode: 'denied-default' };
   } catch {
-    return { type: 'geolocation', preempted: false };
+    return { type: 'geolocation', preempted: false, mode: 'error' };
   }
 }
 
@@ -391,9 +390,11 @@ export async function resolveObstacles(page, opts = {}) {
   const adblock = await resolveAntiAdblock(page);
   if (adblock.detected) obstacles.push(adblock);
 
-  // 5. Waiting rooms (Cloudflare, Queue-it)
-  const waitingRoom = await resolveWaitingRoom(page);
-  if (waitingRoom.detected) obstacles.push(waitingRoom);
+  // 5. Waiting rooms (Cloudflare, Queue-it); the second, after-scroll pass skips them
+  if (!opts.skipWaitingRoom) {
+    const waitingRoom = await resolveWaitingRoom(page);
+    if (waitingRoom.detected) obstacles.push(waitingRoom);
+  }
 
   // 6. Generic overlays (catch-all, run last)
   const overlay = await resolveGenericOverlay(page);
@@ -422,19 +423,19 @@ export async function resolveObstacles(page, opts = {}) {
  * Pre-flight context setup: call before any page navigations.
  * Grants permissions, sets geolocation, etc.
  */
-export async function preflightContext(context) {
+export async function preflightContext(context, opts = {}) {
   const results = [];
 
-  const geo = await blockGeolocationPrompt(context);
+  const geo = await blockGeolocationPrompt(context, opts);
   results.push(geo);
 
-  // Dismiss browser permission dialogs automatically
+  // Every dialog is answered, or the page hangs: alert / confirm / beforeunload accepted, a prompt dismissed
   try {
     context.on('dialog', async dialog => {
-      const type = dialog.type();
-      if (type === 'alert' || type === 'confirm') {
-        await dialog.accept();
-      }
+      try {
+        if (dialog.type() === 'prompt') await dialog.dismiss();
+        else await dialog.accept();
+      } catch {}
     });
     results.push({ type: 'dialog-handler', installed: true });
   } catch {
