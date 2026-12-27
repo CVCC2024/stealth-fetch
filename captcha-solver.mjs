@@ -39,6 +39,16 @@ export async function detectCaptcha(page) {
       found.details.title = title;
       return found;
     }
+    // A Cloudflare interstitial names its kind in the page script (cType: 'managed' / 'interactive' /
+    // 'non-interactive'), whatever its title or markup (Scrapling's _detect_cloudflare). A Turnstile widget
+    // embedded in an ordinary page (a contact form) is not this: the page itself is readable.
+    const cType = (document.documentElement?.innerHTML || '').match(/cType:\s*'(non-interactive|managed|interactive)'/);
+    if (cType) {
+      found.type = 'cloudflare-challenge';
+      found.details.title = title;
+      found.details.cType = cType[1];
+      return found;
+    }
 
     // Cloudflare Turnstile
     const turnstileFrame = document.querySelector(
@@ -142,12 +152,30 @@ export async function autoSolve(page, captchaInfo, opts = {}) {
   return { solved: false, method: 'none', waitMs: 0 };
 }
 
+/**
+ * Click the Cloudflare challenge box by position (Scrapling's _cloudflare_solver): the widget's checkbox sits in
+ * a closed shadow root inside the challenge-platform iframe, where a locator often cannot reach it, but it is
+ * always 26-28 px right and 25-27 px down from the iframe's top-left corner. Returns true when it clicked.
+ */
+const CF_FRAME_RE = /challenges\.cloudflare\.com\/cdn-cgi\/challenge-platform\//;
+export async function clickChallengeBox(page) {
+  const frame = page.frames().find((f) => CF_FRAME_RE.test(f.url()));
+  if (!frame) return false;
+  let box = null;
+  try { box = await (await frame.frameElement()).boundingBox(); } catch {}
+  if (!box || !box.width) return false;
+  const rnd = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
+  try { await page.mouse.click(box.x + rnd(26, 28), box.y + rnd(25, 27), { delay: rnd(100, 200) }); } catch { return false; }
+  return true;
+}
+
 async function solveCloudflareChallenge(page, maxWait) {
   // Cloudflare managed challenges often auto-pass after a few seconds
   // if the browser looks legitimate. Wait and check for redirect.
   const startUrl = page.url();
   const pollInterval = 1000;
   let elapsed = 0;
+  let boxClicks = 0;
 
   while (elapsed < maxWait) {
     await page.waitForTimeout(pollInterval);
@@ -173,6 +201,7 @@ async function solveCloudflareChallenge(page, maxWait) {
     }
 
     // Try clicking the Turnstile checkbox if it appeared
+    let clicked = false;
     try {
       const turnstileFrame = page.frameLocator(
         'iframe[src*="challenges.cloudflare.com"]'
@@ -182,9 +211,16 @@ async function solveCloudflareChallenge(page, maxWait) {
       );
       if (await checkbox.isVisible({ timeout: 500 })) {
         await checkbox.click();
+        clicked = true;
         await page.waitForTimeout(2000);
       }
     } catch {}
+    // the locator cannot see into a closed shadow root: click the box by position, at most 3 times
+    if (!clicked && boxClicks < 3 && await clickChallengeBox(page)) {
+      boxClicks++;
+      await page.waitForTimeout(2000);
+      elapsed += 2000;
+    }
   }
 
   return { solved: false, method: 'cf-timeout', waitMs: elapsed };
@@ -192,6 +228,7 @@ async function solveCloudflareChallenge(page, maxWait) {
 
 async function solveTurnstile(page, maxWait) {
   let elapsed = 0;
+  let clicked = false;
 
   // Check if Turnstile already has a response token (auto-solved)
   const preToken = await page.evaluate(() => {
@@ -217,8 +254,11 @@ async function solveTurnstile(page, maxWait) {
     if (await checkbox.first().isVisible({ timeout: 3000 })) {
       await checkbox.first().click();
       elapsed += 3000;
+      clicked = true;
     }
   } catch {}
+  // else by position, which reaches a checkbox in a closed shadow root (see clickChallengeBox)
+  if (!clicked && await clickChallengeBox(page)) { await page.waitForTimeout(1500); elapsed += 1500; }
 
   // Wait for token to appear
   while (elapsed < maxWait) {

@@ -61,6 +61,7 @@ function toPipelineFormat(result) {
     links: (result.links || []).map(l => ({ url: l.href, text: l.text })),
     images: [],
     finalUrl: result.finalUrl || result.url || null,
+    ...(result.html ? { html: result.html } : {}),
     meta: {
       statusCode: result.status,
       via: result.via,
@@ -69,6 +70,7 @@ function toPipelineFormat(result) {
       truncated: !!result.truncated,
       linksTotal: result.linksTotal ?? (result.links?.length || 0),
       linksTruncated: !!result.linksTruncated,
+      shadowChars: result.shadowChars || 0,
       captcha: result.captcha,
       obstacles: result.obstacles,
       creditsUsed: 0,
@@ -91,7 +93,7 @@ export async function stealthRead(url, opts = {}) {
       timeout: opts.timeout || 30000,
       waitAfterLoad: opts.waitAfterLoad || 5000,
       captchaApiKey: opts.captchaApiKey || null,
-      maxChars: opts.maxChars, maxLinks: opts.maxLinks,
+      maxChars: opts.maxChars, maxLinks: opts.maxLinks, includeHtml: !!opts.includeHtml, blockResources: opts.blockResources, settleMs: opts.settleMs,
     });
 
     const formatted = toPipelineFormat(result);
@@ -151,7 +153,7 @@ async function stealthReadHeaded(url, opts = {}) {
       timeout: opts.timeout || 45000,
       waitAfterLoad: opts.waitAfterLoad || 7000,
       captchaApiKey: opts.captchaApiKey || null,
-      maxChars: opts.maxChars, maxLinks: opts.maxLinks,
+      maxChars: opts.maxChars, maxLinks: opts.maxLinks, includeHtml: !!opts.includeHtml, blockResources: opts.blockResources, settleMs: opts.settleMs,
     });
 
     const formatted = toPipelineFormat(result);
@@ -175,6 +177,53 @@ async function stealthReadHeaded(url, opts = {}) {
   }
 }
 
+const hostKey = (u) => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return String(u); } };
+async function hostPause(lastByHost, url, minDelay, maxDelay) {
+  const last = lastByHost.get(hostKey(url));
+  if (last) {
+    const gap = minDelay + Math.random() * (maxDelay - minDelay) - (Date.now() - last);
+    if (gap > 0) await new Promise(r => setTimeout(r, gap));
+  }
+  lastByHost.set(hostKey(url), Date.now());
+}
+
+/**
+ * One browser for many reads: { read(url, opts) → pipeline result, close() }. stealthRead() launches and
+ * deletes a whole Chromium per URL; a run that reads dozens of pages should open one with this and close it
+ * at the end. Same pipeline format as stealthRead; the pause between two reads of the same site is 2-8 s
+ * (minDelayMs / maxDelayMs), none between different sites. A browser that died is reopened once.
+ */
+export function createStealthReader(base = {}) {
+  const minDelay = base.minDelayMs || 2000;
+  const maxDelay = base.maxDelayMs || 8000;
+  const lastByHost = new Map();
+  let session = null;
+  const fetchOpts = (o) => ({
+    timeout: o.timeout || 30000,
+    waitAfterLoad: o.waitAfterLoad || 5000,
+    captchaApiKey: o.captchaApiKey || null,
+    maxChars: o.maxChars, maxLinks: o.maxLinks, includeHtml: !!o.includeHtml, blockResources: o.blockResources, settleMs: o.settleMs,
+  });
+  async function read(url, opts = {}) {
+    const o = { ...base, ...opts };
+    await hostPause(lastByHost, url, minDelay, maxDelay);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!session) session = await createSession({ visible: false, ...base });
+      const result = await stealthFetch(session.context, url, fetchOpts(o));
+      if (result?.error && /has been closed|Target closed|browser has disconnected/i.test(result.error) && attempt === 0) {
+        try { await session.cleanup(); } catch {}
+        session = null;
+        continue;
+      }
+      return toPipelineFormat(result);
+    }
+  }
+  async function close() {
+    if (session) { try { await session.cleanup(); } catch {} session = null; }
+  }
+  return { read, close };
+}
+
 /**
  * Read multiple URLs through stealth-fetch with jitter.
  * Reuses one browser session for the whole batch.
@@ -188,13 +237,16 @@ export async function stealthReadBatch(urls, opts = {}) {
   const { context, cleanup } = await createSession({ visible: false });
   const results = new Map();
 
+  // the pause is per site (2-8 s before the same site again); different restaurants need none
+  const lastByHost = new Map();
   try {
     for (const url of urls.slice(0, maxPerBatch)) {
+      await hostPause(lastByHost, url, minDelay, maxDelay);
       const result = await stealthFetch(context, url, {
         timeout: opts.timeout || 30000,
         waitAfterLoad: opts.waitAfterLoad || 5000,
         captchaApiKey: opts.captchaApiKey || null,
-      maxChars: opts.maxChars, maxLinks: opts.maxLinks,
+      maxChars: opts.maxChars, maxLinks: opts.maxLinks, includeHtml: !!opts.includeHtml, blockResources: opts.blockResources, settleMs: opts.settleMs,
       });
 
       const formatted = toPipelineFormat(result);
@@ -202,10 +254,6 @@ export async function stealthReadBatch(urls, opts = {}) {
 
       console.error(`[stealth-bridge] ${formatted.ok ? 'OK' : 'FAIL'} ${url} (${formatted.text.length} chars, via:${formatted.meta.via})`);
 
-      // Jitter between fetches
-      if (urls.indexOf(url) < urls.length - 1) {
-        await new Promise(r => setTimeout(r, minDelay + Math.random() * (maxDelay - minDelay)));
-      }
     }
 
     // Escalation: retry failures in headed mode if allowed

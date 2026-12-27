@@ -7,16 +7,20 @@
  *
  * Security mitigations baked in:
  * - Disposable Chrome profile per session (auto-deleted)
- * - Clean environment (strips all inherited env vars)
- * - Pinned Patchright version (1.64.3)
- * - System Chrome binary (channel: "chrome") — no third-party builds
- * - uBlock Origin loaded to block tracking scripts
+ * - Pinned Patchright version (1.64.3), driving its bundled Chromium by default; opts.channel
+ *   (or STEALTH_FETCH_CHANNEL=chrome) uses the system Chrome instead
+ * - Images, fonts and media are not downloaded (opts.blockResources: false turns it off); their URLs stay
+ *   in the page, so menu images can still be found
  * - Randomized timing jitter between fetches
+ * (The old header promised a clean environment, system Chrome and uBlock Origin; none of the three was
+ * ever in the code.)
  */
 
 import { chromium } from 'patchright';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm, mkdir } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { detectCaptcha, handleCaptcha } from './captcha-solver.mjs';
@@ -34,8 +38,117 @@ const PROFILES = [
   { viewport: { width: 1280, height: 800 }, ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36', locale: 'en-US', timezone: 'America/Chicago' },
 ];
 
+// The Chrome major the bundled Chromium really is (patchright-core's browsers.json, as Scrapling reads it). The
+// profile bank said Chrome 128-131 on top of Chromium 156: a User-Agent that disagrees with the browser's own
+// version, client hints and TLS is a standard bot signal on Cloudflare and Akamai. null when it cannot be read.
+function drivenChromeMajor() {
+  const req = createRequire(import.meta.url);
+  const cands = [];
+  try { cands.push(req.resolve('patchright-core/browsers.json')); } catch {}
+  try { cands.push(path.join(path.dirname(req.resolve('patchright-core/package.json')), 'browsers.json')); } catch {}
+  try { const p = req.resolve('patchright'); cands.push(path.join(p.slice(0, p.lastIndexOf(`${path.sep}patchright${path.sep}`)), 'patchright-core', 'browsers.json')); } catch {}
+  for (const f of cands) {
+    try {
+      const v = JSON.parse(readFileSync(f, 'utf8')).browsers?.find((b) => b.name === 'chromium')?.browserVersion;
+      if (v) return Number(String(v).split('.')[0]) || null;
+    } catch {}
+  }
+  return null;
+}
+const CHROME_MAJOR = drivenChromeMajor();
+// The operating system the UA names is the one the browser really runs on: a Windows UA from a Mac browser
+// disagrees with navigator.platform and the client hints.
+const HOST_OS = process.platform === 'darwin' ? /Macintosh/ : process.platform === 'win32' ? /Windows/ : null;
+
 function pickProfile() {
-  return PROFILES[Math.floor(Math.random() * PROFILES.length)];
+  const pool = HOST_OS ? PROFILES.filter((p) => HOST_OS.test(p.ua)) : PROFILES;
+  const p = (pool.length ? pool : PROFILES)[Math.floor(Math.random() * (pool.length || PROFILES.length))];
+  let ua = p.ua;
+  if (CHROME_MAJOR) ua = ua.replace(/Chrome\/[\d.]+/, `Chrome/${CHROME_MAJOR}.0.0.0`);
+  if (process.platform === 'linux') ua = ua.replace(/\([^)]*\)/, '(X11; Linux x86_64)');
+  return { ...p, ua };
+}
+
+// Launch flags: a safe subset of Scrapling's STEALTH_ARGS / DEFAULT_ARGS (scrapling/engines/constants.py). Each
+// either removes a headless or automation tell (the hover / pointer settings report a mouse, as a desktop
+// browser does) or turns off background work a fetch never needs. Left out: flags that weaken security, enable
+// device APIs or change network features.
+const LAUNCH_ARGS = [
+  '--disable-blink-features=AutomationControlled',
+  '--no-first-run',
+  '--no-default-browser-check',
+  '--disable-sync',
+  '--disable-translate',
+  '--no-pings',
+  '--disable-infobars',
+  '--disable-breakpad',
+  '--password-store=basic',
+  '--use-mock-keychain',
+  '--disable-hang-monitor',
+  '--disable-session-crashed-bubble',
+  '--disable-search-engine-choice-screen',
+  '--mute-audio',
+  '--hide-scrollbars',
+  '--disable-logging',
+  '--start-maximized',
+  '--window-position=0,0',
+  '--disable-print-preview',
+  '--disable-dev-shm-usage',
+  '--metrics-recording-only',
+  '--disable-crash-reporter',
+  '--disable-prompt-on-repost',
+  '--force-color-profile=srgb',
+  '--disable-domain-reliability',
+  '--disable-background-networking',
+  '--disable-renderer-backgrounding',
+  '--disable-background-timer-throttling',
+  '--disable-backgrounding-occluded-windows',
+  '--disable-client-side-phishing-detection',
+  '--disable-component-extensions-with-background-pages',
+  '--autoplay-policy=user-gesture-required',
+  '--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4',
+  '--disable-features=AudioServiceOutOfProcess,TranslateUI',
+];
+// Playwright defaults a real browser never has (Scrapling's HARMFUL_ARGS).
+const IGNORE_DEFAULT_ARGS = ['--enable-automation', '--disable-popup-blocking', '--disable-component-update', '--disable-default-apps', '--disable-extensions'];
+
+function launchOptions(opts, profile, extraArgs = []) {
+  const channel = opts.channel || process.env.STEALTH_FETCH_CHANNEL || undefined;
+  const o = {
+    headless: opts.visible ? false : true,
+    viewport: opts.viewport || profile.viewport,
+    locale: opts.locale || profile.locale,
+    timezoneId: opts.timezone || profile.timezone,
+    args: [...LAUNCH_ARGS, ...extraArgs],
+    ignoreDefaultArgs: IGNORE_DEFAULT_ARGS,
+  };
+  // system Chrome brings its own version: the bundled Chromium's number would be wrong for it, so its own UA stands
+  if (opts.userAgent) o.userAgent = opts.userAgent;
+  else if (!channel) o.userAgent = profile.ua;
+  if (channel) o.channel = channel;
+  return o;
+}
+
+// What a text read never needs. A Cloudflare / captcha frame is never touched, so a challenge renders as before.
+const BLOCKED_TYPES = new Set(['image', 'font', 'media']);
+const CHALLENGE_HOST_RE = /challenges\.cloudflare\.com|hcaptcha\.com|recaptcha|gstatic\.com\/recaptcha|captcha/i;
+async function blockHeavy(page, opts) {
+  if (opts.blockResources === false) return;
+  try {
+    await page.route('**/*', (route) => {
+      const req = route.request();
+      if (BLOCKED_TYPES.has(req.resourceType()) && !CHALLENGE_HOST_RE.test(req.url())) return route.abort();
+      return route.continue();
+    });
+  } catch {}
+}
+
+// Navigation: the DOM, then up to opts.settleMs (default 8 s) for the network to go quiet. A blocking 30 s wait
+// for networkidle hung on analytics-heavy sites and then loaded the page a second time.
+async function gotoSettled(page, url, opts, timeout) {
+  const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout });
+  try { await page.waitForLoadState('networkidle', { timeout: opts.settleMs ?? 8000 }); } catch {}
+  return response;
 }
 
 function jitter(minMs, maxMs) {
@@ -57,23 +170,7 @@ export async function createSession(opts = {}) {
   const profileDir = await mkdtemp(path.join(tmpdir(), 'avere-stealth-'));
   const profile = pickProfile();
 
-  const launchOpts = {
-    headless: opts.visible ? false : true,
-    viewport: opts.viewport || profile.viewport,
-    userAgent: opts.userAgent || profile.ua,
-    locale: opts.locale || profile.locale,
-    timezoneId: opts.timezone || profile.timezone,
-    args: [
-      '--disable-blink-features=AutomationControlled',
-      '--no-first-run',
-      '--no-default-browser-check',
-      '--disable-sync',
-      '--disable-translate',
-    ],
-    ignoreDefaultArgs: ['--enable-automation'],
-  };
-
-  const context = await chromium.launchPersistentContext(profileDir, launchOpts);
+  const context = await chromium.launchPersistentContext(profileDir, launchOptions(opts, profile));
 
   // Pre-flight: grant geo permissions, install dialog handler, etc.
   await preflightContext(context);
@@ -100,18 +197,42 @@ async function extractPage(page, url, opts = {}) {
   const maxChars = opts.maxChars ?? 60_000;
   const maxLinks = opts.maxLinks ?? 1_000;
   const title = await page.title();
-  const rawText = await page.evaluate(() => document.body?.innerText || '');
+  // Open shadow roots (web components) are outside body.innerText: their text is added after the page's,
+  // once per root and only when the page text does not already hold it (Scrapling's SHADOW_SNAPSHOT_JS idea).
+  const { rawText, shadowChars } = await page.evaluate(() => {
+    const main = document.body?.innerText || '';
+    const parts = [];
+    const roots = new Set();
+    const walk = (root) => {
+      for (const el of root.querySelectorAll('*')) {
+        if (!el.shadowRoot || roots.has(el.shadowRoot)) continue;
+        roots.add(el.shadowRoot);
+        const t = [...el.shadowRoot.children].filter((c) => !/^(STYLE|SCRIPT|TEMPLATE|LINK)$/.test(c.tagName)).map((c) => c.innerText || '').join('\n').trim();
+        if (t && !main.includes(t)) parts.push(t);
+        walk(el.shadowRoot);
+      }
+    };
+    walk(document);
+    const extra = parts.join('\n');
+    return { rawText: extra ? `${main}\n${extra}` : main, shadowChars: extra.length };
+  });
   const fullLength = rawText.length;
   const truncated = maxChars > 0 && fullLength > maxChars;
   const text = truncated ? rawText.substring(0, maxChars) : rawText;
   const rawLinks = await page.evaluate(() => {
     const map = new Map();
-    for (const a of document.querySelectorAll('a[href]')) {
+    // links inside open shadow roots too
+    const anchors = [...document.querySelectorAll('a[href]')];
+    const walk = (root) => { for (const el of root.querySelectorAll('*')) if (el.shadowRoot) { anchors.push(...el.shadowRoot.querySelectorAll('a[href]')); walk(el.shadowRoot); } };
+    walk(document);
+    for (const a of anchors) {
       const href = a.href;
       if (!href || !/^https?:/i.test(href)) continue;
       const key = href.replace(/#.*$/, '');
-      const text = (a.innerText || a.textContent || a.getAttribute('aria-label') || a.getAttribute('title') || a.querySelector('img')?.alt || '')
-        .replace(/\s+/g, ' ').trim().slice(0, 120);
+      // each candidate trimmed before the next is tried: a pretty-printed image link's textContent is only
+      // whitespace, which used to win over its aria-label, title and image alt
+      const text = [a.innerText, a.textContent, a.getAttribute('aria-label'), a.getAttribute('title'), a.querySelector('img')?.alt]
+        .map((s) => String(s || '').replace(/\s+/g, ' ').trim()).find(Boolean)?.slice(0, 120) || '';
       const prev = map.get(key);
       if (!prev) map.set(key, { href: key, text });
       else if (!prev.text && text) prev.text = text;
@@ -123,7 +244,17 @@ async function extractPage(page, url, opts = {}) {
   const links = linksTruncated ? rawLinks.slice(0, maxLinks) : rawLinks;
   let finalUrl = url;
   try { finalUrl = page.url() || url; } catch {}
-  return { title, text, fullLength, truncated, links, linksTotal, linksTruncated, finalUrl };
+  // The rendered HTML, on request (opts.includeHtml): links and menu <img> tags that only exist after the
+  // page's scripts ran. Capped at opts.maxHtml (default 2,000,000 characters) so a site dump is not held.
+  let html = '', htmlTruncated = false;
+  if (opts.includeHtml) {
+    try {
+      html = await page.content();
+      const maxHtml = opts.maxHtml ?? 2_000_000;
+      if (maxHtml > 0 && html.length > maxHtml) { html = html.slice(0, maxHtml); htmlTruncated = true; }
+    } catch {}
+  }
+  return { title, text, fullLength, truncated, links, linksTotal, linksTruncated, finalUrl, shadowChars, html, htmlTruncated };
 }
 
 /**
@@ -136,37 +267,14 @@ async function stealthFetchHttp1Fallback(url, opts = {}) {
   const timeout = opts.timeout || 30000;
   const waitAfterLoad = opts.waitAfterLoad || 5000;
 
-  const context = await chromium.launchPersistentContext(profileDir, {
-    headless: opts.visible ? false : true,
-    viewport: profile.viewport,
-    userAgent: profile.ua,
-    locale: profile.locale,
-    timezoneId: profile.timezone,
-    args: [
-      '--disable-blink-features=AutomationControlled',
-      '--no-first-run',
-      '--no-default-browser-check',
-      '--disable-sync',
-      '--disable-translate',
-      '--disable-http2',
-    ],
-    ignoreDefaultArgs: ['--enable-automation'],
-  });
+  const context = await chromium.launchPersistentContext(profileDir, launchOptions(opts, profile, ['--disable-http2']));
 
   await preflightContext(context);
   const page = await context.newPage();
+  await blockHeavy(page, opts);
 
   try {
-    let response;
-    try {
-      response = await page.goto(url, { waitUntil: 'networkidle', timeout });
-    } catch (navErr) {
-      if (navErr.message?.includes('Timeout')) {
-        response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout });
-      } else {
-        throw navErr;
-      }
-    }
+    let response = await gotoSettled(page, url, opts, timeout);
 
     const captchaInfo = await detectCaptcha(page);
     let captchaResult = { detected: false, type: null, solved: false, method: 'none', cost: 0 };
@@ -180,7 +288,7 @@ async function stealthFetchHttp1Fallback(url, opts = {}) {
     const rateLimitInfo = await checkRateLimit(response);
     if (rateLimitInfo.detected) {
       await page.waitForTimeout(rateLimitInfo.waitSeconds * 1000);
-      try { response = await page.goto(url, { waitUntil: 'networkidle', timeout }); } catch {}
+      try { response = await gotoSettled(page, url, opts, timeout); } catch {}
     }
 
     const obstacleResult = await resolveObstacles(page);
@@ -207,7 +315,7 @@ async function stealthFetchHttp1Fallback(url, opts = {}) {
       obstacles: obstacleResult.totalDetected > 0 ? obstacleResult : null,
     };
   } catch (err) {
-    return { url, finalUrl: null, status: null, title: null, text: null, fullLength: 0, truncated: false, links: [], linksTotal: 0, linksTruncated: false, error: err.message, via: 'stealth-error', captcha: null, obstacles: null };
+    return { url, finalUrl: null, status: null, title: null, text: null, fullLength: 0, truncated: false, links: [], linksTotal: 0, linksTruncated: false, shadowChars: 0, html: '', htmlTruncated: false, error: err.message, via: 'stealth-error', captcha: null, obstacles: null };
   } finally {
     await page.close();
     try { await context.close(); } catch {}
@@ -229,21 +337,14 @@ export async function stealthFetch(context, url, opts = {}) {
   const waitAfterLoad = opts.waitAfterLoad || 5000;
 
   const page = await context.newPage();
+  await blockHeavy(page, opts);
   try {
     let response;
     let http2Fallback = false;
     try {
-      response = await page.goto(url, {
-        waitUntil: 'networkidle',
-        timeout,
-      });
+      response = await gotoSettled(page, url, opts, timeout);
     } catch (navErr) {
-      if (navErr.message?.includes('Timeout')) {
-        response = await page.goto(url, {
-          waitUntil: 'domcontentloaded',
-          timeout,
-        });
-      } else if (navErr.message?.includes('ERR_HTTP2') || navErr.message?.includes('HTTP2')) {
+      if (navErr.message?.includes('ERR_HTTP2') || navErr.message?.includes('HTTP2')) {
         // HTTP/2 protocol error — some servers have buggy HTTP/2 implementations.
         // Close this page, spawn a fresh context with --disable-http2, fetch there.
         console.error(`[stealth-fetch] HTTP/2 error on ${url}, retrying with HTTP/1.1...`);
@@ -302,7 +403,7 @@ export async function stealthFetch(context, url, opts = {}) {
       await page.waitForTimeout(rateLimitInfo.waitSeconds * 1000);
       // Retry the navigation once
       try {
-        response = await page.goto(url, { waitUntil: 'networkidle', timeout });
+        response = await gotoSettled(page, url, opts, timeout);
       } catch {}
     }
 
@@ -357,6 +458,9 @@ export async function stealthFetch(context, url, opts = {}) {
       links: [],
       linksTotal: 0,
       linksTruncated: false,
+      shadowChars: 0,
+      html: '',
+      htmlTruncated: false,
       error: err.message,
       via: 'stealth-error',
       captcha: null,
@@ -378,17 +482,19 @@ export async function batchFetch(urls, opts = {}) {
   const { context, cleanup } = await createSession(opts);
   const results = [];
 
+  // The pause is per site: two different restaurants need no gap between them, the same site gets 2-8 s
+  const lastByHost = new Map();
+  const hostOf = (u) => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return u; } };
   try {
     for (const url of urls.slice(0, batchLimit)) {
+      const last = lastByHost.get(hostOf(url));
+      if (last) { const gap = minDelay + Math.random() * (maxDelay - minDelay) - (Date.now() - last); if (gap > 0) await jitter(gap, gap); }
+      lastByHost.set(hostOf(url), Date.now());
       const result = await stealthFetch(context, url, opts);
       results.push(result);
       const captchaTag = result.captcha ? ` [captcha:${result.captcha.type}→${result.captcha.method}]` : '';
       const obstacleTag = result.obstacles ? ` [obstacles:${result.obstacles.totalResolved}/${result.obstacles.totalDetected}]` : '';
       console.error(`[stealth-fetch] ${result.status || 'ERR'} ${url} (${result.text?.length || 0} chars, via:${result.via}${captchaTag}${obstacleTag})`);
-
-      if (urls.indexOf(url) < urls.length - 1) {
-        await jitter(minDelay, maxDelay);
-      }
     }
   } finally {
     await cleanup();
